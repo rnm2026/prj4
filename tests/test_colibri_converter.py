@@ -1324,3 +1324,127 @@ def test_indra_export_layout_and_picture_to_docx_and_xlsx(tmp_path):
     assert "Адрес слева" in vals
     assert "Адрес справа" in vals
     assert 2500 in vals
+
+
+def test_indra_page_from_obj_uses_fallback_size_not_max_bbox():
+    from types import SimpleNamespace
+
+    from colibri_converter.render.indra_ocr import _page_from_obj
+
+    fake_page = SimpleNamespace(
+        blocks=[
+            {"label": "Text", "bbox": [120, 140, 700, 320], "text": "Левый блок"},
+            {"label": "Text", "bbox": [900, 140, 1200, 600], "text": "Правый блок"},
+        ],
+        markdown="",
+    )
+    parsed = _page_from_obj(fake_page, 0, fallback_size=(1654.0, 2339.0))
+    assert parsed.width == 1654.0
+    assert parsed.height == 2339.0
+
+
+def test_indra_blocks_to_html_table_global_columns_and_native():
+    from colibri_converter.render.indra_ocr import OcrBlock, _blocks_to_html_table
+
+    native = _blocks_to_html_table(
+        [OcrBlock("Table", (0, 0, 400, 200), "<table><tr><th>A</th><th>B</th></tr></table>")]
+    )
+    assert "<th>A</th>" in native and "<th>B</th>" in native
+
+    aligned = _blocks_to_html_table(
+        [
+            OcrBlock("Text", (10, 10, 90, 30), "№"),
+            OcrBlock("Text", (140, 10, 300, 30), "Услуга"),
+            OcrBlock("Text", (360, 10, 460, 30), "Сумма"),
+            OcrBlock("Text", (10, 50, 90, 70), "1"),
+            OcrBlock("Text", (360, 50, 460, 70), "147850"),
+        ]
+    )
+    assert "<tr><td>1</td><td></td><td>147850</td></tr>" in aligned
+
+
+def test_indra_detect_extra_pictures_finds_stamp_and_logo(tmp_path):
+    pytest.importorskip("numpy")
+    PIL_Image = pytest.importorskip("PIL.Image")
+    PIL_ImageDraw = pytest.importorskip("PIL.ImageDraw")
+
+    from colibri_converter.render.indra_ocr import OcrBlock, OcrPage, detect_extra_pictures
+
+    img = PIL_Image.new("RGB", (800, 1000), "white")
+    draw = PIL_ImageDraw.Draw(img)
+    # Чёрный логотип-кольцо вверху по центру
+    draw.ellipse((340, 40, 460, 160), outline="black", width=12)
+    # Синяя круглая печать внизу по центру
+    draw.ellipse((340, 620, 480, 760), outline=(20, 90, 200), width=10)
+    src = tmp_path / "baur_mock.png"
+    img.save(src)
+
+    page = OcrPage(
+        index=0,
+        width=800.0,
+        height=1000.0,
+        blocks=[
+            OcrBlock("Text", (40, 50, 260, 170), "Адрес слева"),
+            OcrBlock("Text", (540, 50, 760, 170), "Адрес справа"),
+        ],
+    )
+    found = detect_extra_pictures(src, [page])
+    assert found >= 2
+    pics = [b for b in page.blocks if b.label == "Picture"]
+    assert len(pics) >= 2
+    assert all(b.image_bytes for b in pics)
+
+
+def test_indra_positioned_docx_textboxes_and_xlsx_grid(tmp_path):
+    import io
+    import zipfile
+
+    from colibri_converter.engine import ocr_pages_to_docx, ocr_pages_to_xlsx
+    from colibri_converter.render.indra_ocr import OcrBlock, OcrPage
+
+    PIL_Image = pytest.importorskip("PIL.Image")
+    openpyxl = pytest.importorskip("openpyxl")
+
+    buf = io.BytesIO()
+    PIL_Image.new("RGB", (100, 100), (20, 90, 200)).save(buf, format="PNG")
+    pic_bytes = buf.getvalue()
+    src = tmp_path / "positioned.png"
+    src.write_bytes(pic_bytes)
+
+    page = OcrPage(
+        index=0,
+        width=1654.0,
+        height=2339.0,
+        blocks=[
+            OcrBlock("Text", (100, 120, 600, 340), "ТОО «Альфа»\nБИН 123456"),
+            OcrBlock("Picture", (720, 100, 920, 300), "", image_bytes=pic_bytes),
+            OcrBlock("Text", (1050, 120, 1550, 340), "ТОО «Бета»\nАлматы"),
+            OcrBlock("Text", (500, 420, 1150, 490), "ПРЕЙСКУРАНТ ЦЕН"),
+            OcrBlock(
+                "Table",
+                (100, 560, 1550, 980),
+                "<table><tr><th>№</th><th>Услуга</th><th>Цена</th></tr>"
+                "<tr><td>1</td><td>Охрана</td><td>147850</td></tr></table>",
+            ),
+        ],
+    )
+
+    out_docx = tmp_path / "pos.docx"
+    ocr_pages_to_docx(src, [page], out_docx, layout_mode="positioned")
+    with zipfile.ZipFile(out_docx) as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+    assert "w:txbxContent" in doc_xml
+    assert "w:tblpPr" in doc_xml
+    assert "wp:anchor" in doc_xml
+    assert "ТОО «Альфа»" in doc_xml
+    assert "ПРЕЙСКУРАНТ ЦЕН" in doc_xml
+
+    out_xlsx = tmp_path / "pos.xlsx"
+    ocr_pages_to_xlsx(src, [page], out_xlsx, layout_mode="positioned")
+    wb = openpyxl.load_workbook(str(out_xlsx))
+    ws = wb.active
+    assert len(ws._images) == 1
+    vals = [str(c.value) for row in ws.iter_rows() for c in row if c.value is not None]
+    assert any("Альфа" in v for v in vals)
+    assert any("Бета" in v for v in vals)
+    assert "147850" in vals

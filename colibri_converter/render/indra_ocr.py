@@ -37,7 +37,10 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 )
 OCR_SORT_MODES: tuple[str, ...] = ("auto", "row", "xycut", "indra")
+LAYOUT_MODES: tuple[str, ...] = ("positioned", "flow")
 BLOCK_TYPES: tuple[str, ...] = ("Text", "Table", "Picture")
+DEFAULT_OCR_DPI = 200
+_CROP_OCR_PAD_PX = 28
 DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
 DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 IMG_TOKEN_PREFIX = "[[COLIBRI_IMG_"
@@ -118,7 +121,11 @@ def canonical_block_type(label: str) -> str:
     low = (label or "").strip().lower()
     if "table" in low:
         return "Table"
-    if any(k in low for k in ("picture", "figure", "image", "photo", "logo", "stamp")):
+    pic_keys = (
+        "picture", "figure", "image", "photo", "logo",
+        "stamp", "seal", "graphic", "chart", "diagram", "signature", "emblem",
+    )
+    if any(k in low for k in pic_keys):
         return "Picture"
     return "Text"
 
@@ -318,6 +325,301 @@ def populate_picture_crops(source: Path, pages: list[OcrPage], *, dpi: int = 200
         for blk in need:
             if blk.image_bytes is None:
                 blk.image_bytes = crop_block_png(img, blk.bbox, page.width, page.height)
+
+
+def get_source_page_size(
+    source: Path,
+    page_index: int = 0,
+    *,
+    dpi: int = DEFAULT_OCR_DPI,
+) -> tuple[float, float]:
+    """Быстро возвращает размер страницы ``(w, h)`` в пикселях при указанном ``dpi``."""
+    src = Path(source)
+    ext = src.suffix.lower()
+    if ext == ".pdf":
+        try:
+            import fitz
+
+            scale = max(72, min(400, int(dpi))) / 72.0
+            with fitz.open(src) as doc:
+                if not len(doc):
+                    return (0.0, 0.0)
+                rect = doc[max(0, min(page_index, len(doc) - 1))].rect
+                return (float(rect.width * scale), float(rect.height * scale))
+        except Exception as exc:
+            log.debug("Не удалось получить размер PDF-страницы: %s", exc)
+            return (0.0, 0.0)
+    if ext in IMAGE_EXTENSIONS:
+        try:
+            from PIL import Image, ImageOps
+
+            with Image.open(src) as im:
+                transposed = ImageOps.exif_transpose(im)
+                return (float(transposed.width), float(transposed.height))
+        except Exception as exc:
+            log.debug("Не удалось получить размер изображения: %s", exc)
+            return (0.0, 0.0)
+    return (0.0, 0.0)
+
+
+def _extract_page_obj_size(page_obj: Any) -> tuple[float, float]:
+    """Извлекает реальные ``(width, height)`` страницы из объекта Indra (если есть)."""
+    w = float(getattr(page_obj, "width", 0.0) or 0.0)
+    h = float(getattr(page_obj, "height", 0.0) or 0.0)
+    if w > 0 and h > 0:
+        return (w, h)
+    for attr in ("image_size", "page_size", "size"):
+        val = getattr(page_obj, attr, None)
+        if isinstance(val, (tuple, list)) and len(val) >= 2:
+            vw, vh = float(val[0] or 0.0), float(val[1] or 0.0)
+            if vw > 0 and vh > 0:
+                return (vw, vh)
+    img_bbox = getattr(page_obj, "image_bbox", None)
+    if isinstance(img_bbox, (tuple, list)) and len(img_bbox) >= 4:
+        vw = float(img_bbox[2] or 0.0) - float(img_bbox[0] or 0.0)
+        vh = float(img_bbox[3] or 0.0) - float(img_bbox[1] or 0.0)
+        if vw > 0 and vh > 0:
+            return (vw, vh)
+    img_attr = getattr(page_obj, "image", None)
+    size_attr = getattr(img_attr, "size", None) if img_attr is not None else None
+    if isinstance(size_attr, (tuple, list)) and len(size_attr) >= 2:
+        vw, vh = float(size_attr[0] or 0.0), float(size_attr[1] or 0.0)
+        if vw > 0 and vh > 0:
+            return (vw, vh)
+    return (0.0, 0.0)
+
+
+def _bbox_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / min(area_a, area_b)
+
+
+def _boxes_from_mask_cv2(
+    mask: Any,
+    *,
+    min_w: int,
+    min_h: int,
+    max_area: float,
+    kernel_size: int,
+) -> list[tuple[int, int, int, int]]:
+    import cv2
+
+    k = max(3, int(kernel_size))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    closed = cv2.dilate(closed, kernel, iterations=1)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out: list[tuple[int, int, int, int]] = []
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w < min_w or h < min_h:
+            continue
+        if float(w * h) > max_area:
+            continue
+        if max(w / max(1, h), h / max(1, w)) > 8.5:
+            continue
+        roi = mask[y : y + h, x : x + w]
+        if float(roi.mean()) / 255.0 < 0.015:
+            continue
+        out.append((x, y, x + w, y + h))
+    return out
+
+
+def _boxes_from_mask_numpy(
+    mask: Any,
+    *,
+    min_w: int,
+    min_h: int,
+    max_area: float,
+    cell: int = 16,
+) -> list[tuple[int, int, int, int]]:
+    """Лёгкий fallback поиска графических областей без OpenCV (чистый NumPy)."""
+    import numpy as np
+
+    h, w = mask.shape[:2]
+    gh = (h + cell - 1) // cell
+    gw = (w + cell - 1) // cell
+    grid = np.zeros((gh, gw), dtype=bool)
+    for r in range(gh):
+        y0, y1 = r * cell, min(h, (r + 1) * cell)
+        for c in range(gw):
+            x0, x1 = c * cell, min(w, (c + 1) * cell)
+            if mask[y0:y1, x0:x1].any():
+                grid[r, c] = True
+
+    visited = np.zeros_like(grid)
+    out: list[tuple[int, int, int, int]] = []
+    for r in range(gh):
+        for c in range(gw):
+            if not grid[r, c] or visited[r, c]:
+                continue
+            stack = [(r, c)]
+            visited[r, c] = True
+            r0 = r1 = r
+            c0 = c1 = c
+            while stack:
+                cr, cc = stack.pop()
+                r0, r1 = min(r0, cr), max(r1, cr)
+                c0, c1 = min(c0, cc), max(c1, cc)
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < gh and 0 <= nc < gw and grid[nr, nc] and not visited[nr, nc]:
+                            visited[nr, nc] = True
+                            stack.append((nr, nc))
+            bx0, by0 = c0 * cell, r0 * cell
+            bx1, by1 = min(w, (c1 + 1) * cell), min(h, (r1 + 1) * cell)
+            bw, bh = bx1 - bx0, by1 - by0
+            if bw < min_w or bh < min_h or float(bw * bh) > max_area:
+                continue
+            if max(bw / max(1, bh), bh / max(1, bw)) > 8.5:
+                continue
+            out.append((bx0, by0, bx1, by1))
+    return out
+
+
+def detect_extra_pictures(
+    source: Path,
+    pages: list[OcrPage],
+    *,
+    dpi: int = DEFAULT_OCR_DPI,
+) -> int:
+    """Автопоиск логотипов, печатей и подписей, пропущенных layout-моделью Indra."""
+    try:
+        import numpy as np
+    except ImportError:
+        return 0
+
+    try:
+        import cv2
+
+        has_cv2 = True
+    except ImportError:
+        has_cv2 = False
+
+    added = 0
+    for page in pages:
+        try:
+            img = render_page_image(source, page.index, dpi=dpi)
+        except Exception as exc:
+            log.debug("Автопоиск картинок пропущен (стр. %d): %s", page.index, exc)
+            continue
+
+        arr = np.asarray(img)
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            continue
+        ih, iw = arr.shape[:2]
+        if ih < 80 or iw < 80:
+            continue
+        if page.width <= 0:
+            page.width = float(iw)
+        if page.height <= 0:
+            page.height = float(ih)
+
+        rgb = arr[:, :, :3].astype(np.int16)
+        mx = rgb.max(axis=2)
+        mn = rgb.min(axis=2)
+        sat = mx - mn
+        gray = (rgb[:, :, 0] * 299 + rgb[:, :, 1] * 587 + rgb[:, :, 2] * 114) // 1000
+
+        # 1. Цветные печати / штампы / синие или красные подписи
+        color_mask = ((sat >= 36) & (mn < 228)).astype(np.uint8) * 255
+
+        # 2. Тёмная графика строго вне всех распознанных блоков Text и Table
+        dark_mask = (gray < 185).astype(np.uint8) * 255
+        if has_cv2:
+            hk = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, iw // 10), 1))
+            vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(40, ih // 10)))
+            h_lines = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, hk)
+            v_lines = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, vk)
+            lines = cv2.dilate(h_lines | v_lines, None, iterations=2)
+            dark_mask = cv2.subtract(dark_mask, lines)
+
+        sx = iw / max(1.0, page.width)
+        sy = ih / max(1.0, page.height)
+        for blk in page.blocks:
+            btype = canonical_block_type(blk.label)
+            if btype in ("Text", "Table"):
+                x0 = max(0, int(blk.bbox[0] * sx) - 4)
+                y0 = max(0, int(blk.bbox[1] * sy) - 4)
+                x1 = min(iw, int(blk.bbox[2] * sx) + 4)
+                y1 = min(ih, int(blk.bbox[3] * sy) + 4)
+                dark_mask[y0:y1, x0:x1] = 0
+
+        min_dim = max(38, int(min(iw, ih) * 0.032))
+        max_area = float(iw * ih) * 0.72
+        k_sz = max(11, int(min(iw, ih) * 0.014))
+
+        if has_cv2:
+            cand_color = _boxes_from_mask_cv2(
+                color_mask, min_w=min_dim, min_h=min_dim, max_area=max_area, kernel_size=k_sz
+            )
+            cand_dark = _boxes_from_mask_cv2(
+                dark_mask, min_w=min_dim, min_h=min_dim, max_area=max_area, kernel_size=k_sz
+            )
+        else:
+            cand_color = _boxes_from_mask_numpy(
+                color_mask, min_w=min_dim, min_h=min_dim, max_area=max_area
+            )
+            cand_dark = _boxes_from_mask_numpy(
+                dark_mask, min_w=min_dim, min_h=min_dim, max_area=max_area
+            )
+
+        existing_pics = [
+            b.bbox for b in page.blocks if canonical_block_type(b.label) == "Picture"
+        ]
+        all_cands: list[tuple[int, int, int, int]] = []
+        for box in cand_color + cand_dark:
+            fbox = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            if any(
+                _bbox_iou(fbox, (float(c[0]), float(c[1]), float(c[2]), float(c[3]))) > 0.35
+                for c in all_cands
+            ):
+                continue
+            all_cands.append(box)
+
+        next_ro = max((b.reading_order for b in page.blocks), default=-1) + 1
+        inv_x = page.width / max(1.0, float(iw))
+        inv_y = page.height / max(1.0, float(ih))
+        for bx0, by0, bx1, by1 in all_cands:
+            pad = 6
+            px0, py0 = max(0, bx0 - pad), max(0, by0 - pad)
+            px1, py1 = min(iw, bx1 + pad), min(ih, by1 + pad)
+            page_bbox = (
+                round(px0 * inv_x, 2),
+                round(py0 * inv_y, 2),
+                round(px1 * inv_x, 2),
+                round(py1 * inv_y, 2),
+            )
+            if any(_bbox_iou(page_bbox, ep) > 0.30 for ep in existing_pics):
+                continue
+            crop_png = crop_block_png(img, page_bbox, page.width, page.height)
+            if crop_png is None:
+                continue
+            page.blocks.append(
+                OcrBlock(
+                    label="Picture",
+                    bbox=page_bbox,
+                    content="",
+                    confidence=0.85,
+                    reading_order=next_ro,
+                    image_bytes=crop_png,
+                    modified=False,
+                )
+            )
+            existing_pics.append(page_bbox)
+            next_ro += 1
+            added += 1
+    return added
 
 
 # ---------------------------------------------------------------------------
@@ -1281,7 +1583,12 @@ def _page_from_dict(data: dict[str, Any], index: int) -> OcrPage:
     )
 
 
-def _page_from_obj(page_obj: Any, index: int) -> OcrPage:
+def _page_from_obj(
+    page_obj: Any,
+    index: int,
+    *,
+    fallback_size: tuple[float, float] = (0.0, 0.0),
+) -> OcrPage:
     if isinstance(page_obj, dict):
         return _page_from_dict(page_obj, index)
     if hasattr(page_obj, "model_dump"):
@@ -1324,12 +1631,37 @@ def _page_from_obj(page_obj: Any, index: int) -> OcrPage:
                 OcrBlock(label="Text", bbox=bbox, content=txt, confidence=conf, reading_order=pos)
             )
 
-    width = float(getattr(page_obj, "width", 0.0) or 0.0)
-    height = float(getattr(page_obj, "height", 0.0) or 0.0)
-    if width <= 0 and blocks:
-        width = max(b.bbox[2] for b in blocks)
-    if height <= 0 and blocks:
-        height = max(b.bbox[3] for b in blocks)
+    # Добираем картинки из page.pictures, если их не оказалось в page.blocks
+    raw_pics = getattr(page_obj, "pictures", None) or []
+    existing_pics = [b.bbox for b in blocks if canonical_block_type(b.label) == "Picture"]
+    for pic in raw_pics:
+        pb = _normalize_bbox(pic.get("bbox") if isinstance(pic, dict) else pic)
+        if pb[2] - pb[0] < 8 or pb[3] - pb[1] < 8:
+            continue
+        if any(_bbox_iou(pb, ep) > 0.35 for ep in existing_pics):
+            continue
+        blocks.append(
+            OcrBlock(
+                label="Picture",
+                bbox=pb,
+                content="",
+                confidence=1.0,
+                reading_order=len(blocks),
+            )
+        )
+        existing_pics.append(pb)
+
+    width, height = _extract_page_obj_size(page_obj)
+    if (width <= 0 or height <= 0) and fallback_size[0] > 0 and fallback_size[1] > 0:
+        width, height = fallback_size
+    if blocks:
+        max_x = max(b.bbox[2] for b in blocks)
+        max_y = max(b.bbox[3] for b in blocks)
+        # Если модель вернула bbox крупнее ожидаемого DPI (например, другой масштаб PDF)
+        if width <= 0 or max_x > width * 1.08:
+            width = max_x
+        if height <= 0 or max_y > height * 1.08:
+            height = max_y
 
     return OcrPage(
         index=index,
@@ -1340,26 +1672,171 @@ def _page_from_obj(page_obj: Any, index: int) -> OcrPage:
     )
 
 
+def _pad_png_bytes(png_bytes: bytes, pad: int = _CROP_OCR_PAD_PX) -> bytes:
+    """Добавляет белые поля вокруг фрагмента, чтобы layout-модель Indra видела таблицу."""
+    if pad <= 0:
+        return png_bytes
+    from PIL import Image
+
+    with Image.open(io.BytesIO(png_bytes)) as im:
+        rgb = im.convert("RGB")
+        canvas = Image.new("RGB", (rgb.width + pad * 2, rgb.height + pad * 2), (255, 255, 255))
+        canvas.paste(rgb, (pad, pad))
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def _cluster_positions(positions: list[int], tol: int = 12) -> list[int]:
+    if not positions:
+        return []
+    ordered = sorted(positions)
+    groups: list[list[int]] = [[ordered[0]]]
+    for val in ordered[1:]:
+        if val - groups[-1][-1] <= tol:
+            groups[-1].append(val)
+        else:
+            groups.append([val])
+    return [int(round(sum(g) / len(g))) for g in groups]
+
+
+def _extract_table_by_grid_lines(
+    padded_png: bytes,
+    crop_blocks: list[OcrBlock],
+    crop_page_w: float,
+    crop_page_h: float,
+) -> str:
+    """Восстанавливает сетку рамки таблицы по линиям (OpenCV) и раскладывает текст по ячейкам."""
+    non_empty = [b for b in crop_blocks if b.content.strip() and "<table" not in b.content.lower()]
+    if not non_empty:
+        return ""
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return ""
+
+    with Image.open(io.BytesIO(padded_png)) as im:
+        arr = np.asarray(im.convert("L"))
+    ih, iw = arr.shape[:2]
+    if ih < 40 or iw < 40:
+        return ""
+
+    bin_inv = cv2.adaptiveThreshold(
+        arr, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
+    )
+    h_len = max(25, iw // 6)
+    v_len = max(25, ih // 6)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
+    h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kernel)
+    v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, v_kernel)
+
+    h_proj = (h_lines > 0).sum(axis=1)
+    v_proj = (v_lines > 0).sum(axis=0)
+    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(25, int(iw * 0.28))]
+    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(25, int(ih * 0.28))]
+    ys = _cluster_positions(raw_ys, tol=max(8, ih // 60))
+    xs = _cluster_positions(raw_xs, tol=max(8, iw // 60))
+    if len(ys) < 2 or len(xs) < 2:
+        return ""
+
+    n_rows = len(ys) - 1
+    n_cols = len(xs) - 1
+    if n_rows * n_cols > 600:
+        return ""
+
+    sx = (iw / crop_page_w) if crop_page_w > 0 else 1.0
+    sy = (ih / crop_page_h) if crop_page_h > 0 else 1.0
+
+    grid: list[list[list[tuple[float, float, str]]]] = [
+        [[] for _ in range(n_cols)] for _ in range(n_rows)
+    ]
+    placed = 0
+    for blk in non_empty:
+        # Если в блоке несколько строк текста — раскладываем весь блок по центру
+        txt = re.sub(r"<[^>]+>", " ", blk.content).strip()
+        if not txt:
+            continue
+        cx = (blk.bbox[0] + blk.bbox[2]) * 0.5 * sx
+        cy = (blk.bbox[1] + blk.bbox[3]) * 0.5 * sy
+        r_idx = next((r for r in range(n_rows) if ys[r] - 4 <= cy <= ys[r + 1] + 4), -1)
+        c_idx = next((c for c in range(n_cols) if xs[c] - 4 <= cx <= xs[c + 1] + 4), -1)
+        if r_idx < 0 or c_idx < 0:
+            continue
+        grid[r_idx][c_idx].append((blk.bbox[1], blk.bbox[0], txt))
+        placed += 1
+
+    if placed == 0:
+        return ""
+
+    rows_html: list[str] = []
+    for r in range(n_rows):
+        cells_html: list[str] = []
+        for c in range(n_cols):
+            items = sorted(grid[r][c], key=lambda t: (t[0], t[1]))
+            cell_txt = "<br>".join(
+                html.escape(it[2], quote=False).replace("\n", "<br>") for it in items
+            )
+            tag = "th" if r == 0 and n_rows >= 2 else "td"
+            cells_html.append(f"<{tag}>{cell_txt}</{tag}>")
+        rows_html.append("<tr>" + "".join(cells_html) + "</tr>")
+    return "<table>" + "".join(rows_html) + "</table>"
+
+
+def _infer_column_intervals(blocks: list[OcrBlock]) -> list[tuple[float, float]]:
+    """Вычисляет общие колонки таблицы по проекции X всех блоков."""
+    spans = sorted((b.bbox[0], b.bbox[2]) for b in blocks if b.bbox[2] > b.bbox[0])
+    if not spans:
+        return []
+    merged: list[list[float]] = [[spans[0][0], spans[0][1]]]
+    for x0, x1 in spans[1:]:
+        prev = merged[-1]
+        if x0 <= prev[1] + 4.0:
+            prev[1] = max(prev[1], x1)
+        else:
+            merged.append([x0, x1])
+    return [(s[0], s[1]) for s in merged]
+
+
 def _blocks_to_html_table(blocks: list[OcrBlock]) -> str:
-    """Если пользователь пометил область как Table, а Indra вернула строки без <table> —
-    собираем аккуратную HTML-таблицу по координатам строк/колонок."""
+    """Собирает HTML-таблицу из блоков: приоритет — нативный <table> от Indra,
+    иначе выравнивание по глобальным колонкам X."""
     non_empty = [b for b in blocks if b.content.strip()]
     if not non_empty:
         return ""
     for b in non_empty:
         if "<table" in b.content.lower():
-            return b.content
+            return sanitize_block_html(b.content)
 
+    # Глобальные колонки по X — пустые ячейки остаются на своих местах
+    col_iv = _infer_column_intervals(non_empty)
     bands = _group_into_row_bands(
         [OcrBlock("Text", b.bbox, b.content) for b in non_empty]
     )
-    rows_html: list[str] = []
+    if len(col_iv) < 2:
+        rows_html: list[str] = []
+        for band in bands:
+            cells = [
+                f"<td>{html.escape(b.content.strip(), quote=False)}</td>"
+                for b in band
+            ]
+            rows_html.append(f"<tr>{''.join(cells)}</tr>")
+        return "<table>" + "".join(rows_html) + "</table>"
+
+    rows_html = []
     for band in bands:
-        cells = [
-            f"<td>{html.escape(b.content.strip(), quote=False)}</td>"
-            for b in band
-        ]
-        rows_html.append(f"<tr>{''.join(cells)}</tr>")
+        buckets: list[list[str]] = [[] for _ in range(len(col_iv))]
+        for b in band:
+            cx = (b.bbox[0] + b.bbox[2]) * 0.5
+            best_c = min(
+                range(len(col_iv)),
+                key=lambda ci: abs(cx - (col_iv[ci][0] + col_iv[ci][1]) * 0.5),
+            )
+            buckets[best_c].append(html.escape(b.content.strip(), quote=False))
+        cells = [f"<td>{'<br>'.join(bucket)}</td>" for bucket in buckets]
+        rows_html.append("<tr>" + "".join(cells) + "</tr>")
     return "<table>" + "".join(rows_html) + "</table>"
 
 
@@ -1425,28 +1902,45 @@ def apply_manual_regions(
                 )
                 continue
 
-            # Новый/изменённый Text или Table -> точечный OCR только по вырезанному фрагменту
+            # Новый/изменённый Text или Table -> точечный OCR с белыми полями
             crop_png = crop_block_png(page_img, reg.bbox, page.width, page.height)
             if crop_png is None:
                 continue
+            padded_png = _pad_png_bytes(crop_png, pad=_CROP_OCR_PAD_PX)
             crop_path = tmp_dir / f"crop_{pos}.png"
-            crop_path.write_bytes(crop_png)
+            crop_path.write_bytes(padded_png)
             crop_pages = ocr_fn(
                 crop_path,
                 threads=threads,
                 model_dir=model_dir,
                 pages=None,
             )
-            crop_blocks = crop_pages[0].blocks if crop_pages else []
+            crop_page = crop_pages[0] if crop_pages else None
+            crop_blocks = crop_page.blocks if crop_page else []
+            crop_md = crop_page.markdown.strip() if crop_page else ""
             if btype == "Table":
-                content = _blocks_to_html_table(crop_blocks)
-                if not content and crop_pages and crop_pages[0].markdown.strip():
-                    content = crop_pages[0].markdown.strip()
+                content = ""
+                for cb in crop_blocks:
+                    if "<table" in cb.content.lower():
+                        content = sanitize_block_html(cb.content)
+                        break
+                if not content and "<table" in crop_md.lower():
+                    m_tbl = _HTML_BLOCK_RE.search(crop_md)
+                    if m_tbl:
+                        content = sanitize_block_html(m_tbl.group(1))
+                if not content and crop_page is not None:
+                    content = _extract_table_by_grid_lines(
+                        padded_png, crop_blocks, crop_page.width, crop_page.height
+                    )
+                if not content:
+                    content = _blocks_to_html_table(crop_blocks)
+                if not content and crop_md:
+                    content = crop_md
             else:
                 sorted_cb = sort_blocks_by_bbox(crop_blocks, mode="row")
                 content = "\n".join(b.content.strip() for b in sorted_cb if b.content.strip())
-                if not content and crop_pages and crop_pages[0].markdown.strip():
-                    content = crop_pages[0].markdown.strip()
+                if not content and crop_md:
+                    content = crop_md
             updated_blocks.append(
                 OcrBlock(
                     label=btype,
@@ -1519,6 +2013,8 @@ def _default_indra_runner(
                 load_kwargs["threads"] = _effective_threads(threads)
             if "furniture" in params:
                 load_kwargs["furniture"] = True
+            if "dpi" in params:
+                load_kwargs["dpi"] = DEFAULT_OCR_DPI
             if "path" in params and portable_dir is not None:
                 load_kwargs["path"] = str(portable_dir)
             elif "model_dir" in params and portable_dir is not None:
@@ -1536,7 +2032,9 @@ def _default_indra_runner(
                     continue
                 if page_num > p1:
                     break
-            result_pages.append(_page_from_obj(page_obj, int(idx)))
+            page_dpi = int(getattr(page_obj, "dpi", 0) or DEFAULT_OCR_DPI)
+            fb_size = get_source_page_size(source, int(idx), dpi=page_dpi)
+            result_pages.append(_page_from_obj(page_obj, int(idx), fallback_size=fb_size))
         return result_pages
     except IndraUnavailableError:
         raise
@@ -1577,6 +2075,7 @@ def run_indra_ocr(
     ocr_fn = runner if runner is not None else _default_indra_runner
     raw_pages = ocr_fn(src, threads=threads, model_dir=model_dir, pages=pages)
     if include_pictures:
+        detect_extra_pictures(src, raw_pages)
         populate_picture_crops(src, raw_pages)
 
     chosen_sort = (sort_mode or "auto").strip().lower()
@@ -1691,3 +2190,570 @@ def indra_json_to_xlsx(
             images_map=images_map,
         )
     return dst
+
+
+# ---------------------------------------------------------------------------
+# Координатная вёрстка: текстовые блоки Word (Text Boxes) и сетка Excel
+# ---------------------------------------------------------------------------
+
+_EMU_PER_PT = 12700
+_TWIPS_PER_PT = 20
+_VML_NS = "urn:schemas-microsoft-com:vml"
+_OFFICE_NS = "urn:schemas-microsoft-com:office:office"
+_WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def _estimate_box_font_pt(lines: list[str], box_h_pt: float) -> float:
+    n_lines = max(1, len(lines))
+    per_line = box_h_pt / n_lines
+    est = per_line * 0.72
+    return round(max(7.0, min(14.0, est)), 1)
+
+
+def _block_plain_lines(block: OcrBlock) -> list[str]:
+    raw = (block.content or "").strip()
+    if not raw:
+        return []
+    cleaned = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
+    cleaned = re.sub(r"</?(p|div|li|h[1-6])\b[^>]*>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = html.unescape(cleaned)
+    return [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+
+
+def _append_positioned_textbox(
+    anchor_para: Any,
+    *,
+    x_pt: float,
+    y_pt: float,
+    w_pt: float,
+    h_pt: float,
+    lines: list[str],
+    align: str = "left",
+    bold: bool = False,
+    font_pt: float = 9.5,
+    z_index: int = 251658240,
+) -> None:
+    """Вставляет настоящий редактируемый текстовый блок Word (Text Box) по координатам."""
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import qn
+
+    style = (
+        f"position:absolute;"
+        f"margin-left:{x_pt:.1f}pt;"
+        f"margin-top:{y_pt:.1f}pt;"
+        f"width:{max(18.0, w_pt):.1f}pt;"
+        f"height:{max(12.0, h_pt):.1f}pt;"
+        f"z-index:{z_index};"
+        f"mso-position-horizontal-relative:page;"
+        f"mso-position-vertical-relative:page;"
+        f"mso-wrap-style:square"
+    )
+    rect_xml = (
+        f'<w:r xmlns:w="{_W_NS}" xmlns:v="{_VML_NS}" xmlns:o="{_OFFICE_NS}">'
+        f'<w:pict>'
+        f'<v:rect style="{style}" stroked="f" filled="f">'
+        f'<v:textbox inset="0,0,0,0" style="mso-fit-shape-to-text:t">'
+        f'<w:txbxContent/>'
+        f'</v:textbox>'
+        f'</v:rect>'
+        f'</w:pict>'
+        f'</w:r>'
+    )
+    r_el = parse_xml(rect_xml)
+    txbx = r_el.find(f".//{{{_W_NS}}}txbxContent")
+    if txbx is None:
+        return
+
+    sz_half_pt = str(int(round(font_pt * 2)))
+    for ln in lines:
+        p_el = OxmlElement("w:p")
+        p_pr = OxmlElement("w:pPr")
+        spacing = OxmlElement("w:spacing")
+        spacing.set(qn("w:before"), "0")
+        spacing.set(qn("w:after"), "0")
+        spacing.set(qn("w:line"), "240")
+        spacing.set(qn("w:lineRule"), "auto")
+        p_pr.append(spacing)
+        if align in ("center", "right"):
+            jc = OxmlElement("w:jc")
+            jc.set(qn("w:val"), align)
+            p_pr.append(jc)
+        p_el.append(p_pr)
+
+        run_el = OxmlElement("w:r")
+        r_pr = OxmlElement("w:rPr")
+        r_fonts = OxmlElement("w:rFonts")
+        for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+            r_fonts.set(qn(attr), "Calibri")
+        r_pr.append(r_fonts)
+        sz = OxmlElement("w:sz")
+        sz.set(qn("w:val"), sz_half_pt)
+        r_pr.append(sz)
+        sz_cs = OxmlElement("w:szCs")
+        sz_cs.set(qn("w:val"), sz_half_pt)
+        r_pr.append(sz_cs)
+        if bold:
+            r_pr.append(OxmlElement("w:b"))
+        run_el.append(r_pr)
+
+        t_el = OxmlElement("w:t")
+        t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        t_el.text = ln
+        run_el.append(t_el)
+        p_el.append(run_el)
+        txbx.append(p_el)
+
+    anchor_para._p.append(r_el)
+
+
+def _append_floating_picture(
+    doc: Any,
+    anchor_para: Any,
+    img_bytes: bytes,
+    *,
+    x_pt: float,
+    y_pt: float,
+    w_pt: float,
+    h_pt: float,
+    doc_pr_id: int,
+    behind_doc: bool = True,
+) -> None:
+    """Вставляет плавающее изображение по точным координатам страницы (``wp:anchor``)."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    inline = doc.part.new_pic_inline(
+        io.BytesIO(img_bytes),
+        width=Pt(max(12.0, w_pt)),
+        height=Pt(max(12.0, h_pt)),
+    )
+
+    anchor = OxmlElement("wp:anchor")
+    anchor.set("distT", "0")
+    anchor.set("distB", "0")
+    anchor.set("distL", "0")
+    anchor.set("distR", "0")
+    anchor.set("simplePos", "0")
+    anchor.set("relativeHeight", str(251650000 + doc_pr_id))
+    anchor.set("behindDoc", "1" if behind_doc else "0")
+    anchor.set("locked", "0")
+    anchor.set("layoutInCell", "1")
+    anchor.set("allowOverlap", "1")
+
+    simple_pos = OxmlElement("wp:simplePos")
+    simple_pos.set("x", "0")
+    simple_pos.set("y", "0")
+    anchor.append(simple_pos)
+
+    pos_h = OxmlElement("wp:positionH")
+    pos_h.set("relativeFrom", "page")
+    off_h = OxmlElement("wp:posOffset")
+    off_h.text = str(int(round(x_pt * _EMU_PER_PT)))
+    pos_h.append(off_h)
+    anchor.append(pos_h)
+
+    pos_v = OxmlElement("wp:positionV")
+    pos_v.set("relativeFrom", "page")
+    off_v = OxmlElement("wp:posOffset")
+    off_v.text = str(int(round(y_pt * _EMU_PER_PT)))
+    pos_v.append(off_v)
+    anchor.append(pos_v)
+
+    extent = inline.find(qn("wp:extent"))
+    if extent is not None:
+        anchor.append(extent)
+
+    eff_ext = OxmlElement("wp:effectExtent")
+    for attr in ("l", "t", "r", "b"):
+        eff_ext.set(attr, "0")
+    anchor.append(eff_ext)
+
+    anchor.append(OxmlElement("wp:wrapNone"))
+
+    doc_pr = inline.find(qn("wp:docPr"))
+    if doc_pr is not None:
+        doc_pr.set("id", str(doc_pr_id))
+        doc_pr.set("name", f"Image {doc_pr_id}")
+        anchor.append(doc_pr)
+
+    c_nv = inline.find(qn("wp:cNvGraphicFramePr"))
+    if c_nv is not None:
+        anchor.append(c_nv)
+
+    graphic = inline.find(qn("a:graphic"))
+    if graphic is not None:
+        anchor.append(graphic)
+
+    r_el = OxmlElement("w:r")
+    drawing = OxmlElement("w:drawing")
+    drawing.append(anchor)
+    r_el.append(drawing)
+    anchor_para._p.append(r_el)
+
+
+def _add_positioned_docx_table(
+    doc: Any,
+    html_fragment: str,
+    *,
+    x_pt: float,
+    y_pt: float,
+    w_pt: float,
+) -> None:
+    """Добавляет реальную таблицу Word, закреплённую по координатам страницы."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    parser = _DocxHtmlParser()
+    parser.feed(html_fragment)
+    parser.close()
+    parser._flush_para()
+
+    tbl_payload = next((pl for k, pl in parser.blocks if k == "table"), None)
+    if tbl_payload is None:
+        return
+    rows_data: list[list[dict[str, Any]]] = tbl_payload["rows"]
+    n_rows = len(rows_data)
+    if not n_rows:
+        return
+
+    occupied: dict[tuple[int, int], tuple[int, int]] = {}
+    placements: list[tuple[int, int, int, int, dict[str, Any]]] = []
+    max_cols = 1
+    for r_idx, row in enumerate(rows_data):
+        c_idx = 0
+        for cell_data in row:
+            while (r_idx, c_idx) in occupied:
+                c_idx += 1
+            cs = max(1, cell_data["colspan"])
+            rs = max(1, min(cell_data["rowspan"], n_rows - r_idx))
+            max_cols = max(max_cols, c_idx + cs)
+            for rr in range(r_idx, r_idx + rs):
+                for cc in range(c_idx, c_idx + cs):
+                    occupied[(rr, cc)] = (r_idx, c_idx)
+            placements.append((r_idx, c_idx, rs, cs, cell_data))
+            c_idx += cs
+
+    tbl = doc.add_table(rows=n_rows, cols=max_cols)
+    try:
+        tbl.style = "Table Grid"
+    except KeyError:
+        pass
+    tbl.autofit = False
+
+    w_tw = max(400, int(round(w_pt * _TWIPS_PER_PT)))
+    x_tw = max(0, int(round(x_pt * _TWIPS_PER_PT)))
+    y_tw = max(0, int(round(y_pt * _TWIPS_PER_PT)))
+    col_tw = max(180, w_tw // max_cols)
+
+    tbl_pr = tbl._tbl.tblPr
+    tbl_w = tbl_pr.find(qn("w:tblW"))
+    if tbl_w is None:
+        tbl_w = OxmlElement("w:tblW")
+        tbl_pr.append(tbl_w)
+    tbl_w.set(qn("w:w"), str(w_tw))
+    tbl_w.set(qn("w:type"), "dxa")
+
+    old_ppr = tbl_pr.find(qn("w:tblpPr"))
+    if old_ppr is not None:
+        tbl_pr.remove(old_ppr)
+    tblp = OxmlElement("w:tblpPr")
+    tblp.set(qn("w:leftFromText"), "0")
+    tblp.set(qn("w:rightFromText"), "0")
+    tblp.set(qn("w:topFromText"), "0")
+    tblp.set(qn("w:bottomFromText"), "0")
+    tblp.set(qn("w:horzAnchor"), "page")
+    tblp.set(qn("w:vertAnchor"), "page")
+    tblp.set(qn("w:tblpX"), str(x_tw))
+    tblp.set(qn("w:tblpY"), str(y_tw))
+    tbl_pr.insert(0, tblp)
+
+    tbl_grid = tbl._tbl.find(qn("w:tblGrid"))
+    if tbl_grid is not None:
+        for grid_col in list(tbl_grid):
+            grid_col.set(qn("w:w"), str(col_tw))
+
+    font_size = 8.5 if max_cols >= 5 else 9.0
+    for r_idx, c_idx, rs, cs, cell_data in placements:
+        top_left = tbl.cell(r_idx, c_idx)
+        cell = top_left.merge(tbl.cell(r_idx + rs - 1, c_idx + cs - 1)) if (
+            rs > 1 or cs > 1
+        ) else top_left
+        tc_pr = cell._tc.get_or_add_tcPr()
+        tc_w = tc_pr.find(qn("w:tcW"))
+        if tc_w is None:
+            tc_w = OxmlElement("w:tcW")
+            tc_pr.append(tc_w)
+        tc_w.set(qn("w:w"), str(col_tw * cs))
+        tc_w.set(qn("w:type"), "dxa")
+
+        para = cell.paragraphs[0]
+        para.paragraph_format.space_before = Pt(1)
+        para.paragraph_format.space_after = Pt(1)
+        for text_val, is_bold, is_italic, is_under in cell_data["runs"]:
+            r = para.add_run(text_val)
+            r.font.size = Pt(font_size)
+            if is_bold:
+                r.bold = True
+            if is_italic:
+                r.italic = True
+            if is_under:
+                r.underline = True
+            _set_run_font(r, "Calibri")
+
+
+def pages_to_docx_positioned(
+    pages: Iterable[OcrPage],
+    dst_docx: Path,
+) -> None:
+    """Создаёт ``.docx`` с точным размещением блоков по координатам страницы.
+
+    - ``Text`` -> редактируемые текстовые блоки Word (Text Boxes / Надписи).
+    - ``Table`` -> реальные таблицы Word, закреплённые по ``(x, y)`` страницы.
+    - ``Picture`` -> плавающие изображения (логотипы/печати) позади текста.
+    """
+    from docx import Document
+    from docx.shared import Pt
+
+    page_list = list(pages)
+    doc = Document()
+    doc.styles["Normal"].font.name = "Calibri"
+    if not page_list:
+        dst_docx = Path(dst_docx)
+        dst_docx.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(dst_docx))
+        return
+
+    first = page_list[0]
+    is_land = first.width > first.height > 0
+    doc_w_pt = 841.9 if is_land else 595.3
+    doc_h_pt = 595.3 if is_land else 841.9
+
+    sec = doc.sections[0]
+    sec.page_width = Pt(doc_w_pt)
+    sec.page_height = Pt(doc_h_pt)
+    sec.left_margin = Pt(10)
+    sec.right_margin = Pt(10)
+    sec.top_margin = Pt(10)
+    sec.bottom_margin = Pt(10)
+
+    img_counter = 1
+    for p_idx, page in enumerate(page_list):
+        if p_idx > 0:
+            doc.add_page_break()
+
+        anchor_para = doc.add_paragraph()
+        anchor_para.paragraph_format.space_before = Pt(0)
+        anchor_para.paragraph_format.space_after = Pt(0)
+
+        pw = page.width if page.width > 0 else max((b.bbox[2] for b in page.blocks), default=1000.0)
+        ph = page.height if page.height > 0 else max(
+            (b.bbox[3] for b in page.blocks), default=1414.0
+        )
+        sx = doc_w_pt / max(1.0, pw)
+        sy = doc_h_pt / max(1.0, ph)
+
+        # Сначала рисуем плавающие картинки позади текста, потом текст и таблицы
+        for blk in page.blocks:
+            btype = canonical_block_type(blk.label)
+            if btype != "Picture" or not blk.image_bytes:
+                continue
+            x_pt = max(0.0, blk.bbox[0] * sx)
+            y_pt = max(0.0, blk.bbox[1] * sy)
+            w_pt = max(16.0, (blk.bbox[2] - blk.bbox[0]) * sx)
+            h_pt = max(16.0, (blk.bbox[3] - blk.bbox[1]) * sy)
+            _append_floating_picture(
+                doc,
+                anchor_para,
+                blk.image_bytes,
+                x_pt=x_pt,
+                y_pt=y_pt,
+                w_pt=w_pt,
+                h_pt=h_pt,
+                doc_pr_id=img_counter,
+                behind_doc=True,
+            )
+            img_counter += 1
+
+        for z_off, blk in enumerate(page.blocks):
+            btype = canonical_block_type(blk.label)
+            if btype == "Picture":
+                continue
+            x_pt = max(0.0, blk.bbox[0] * sx)
+            y_pt = max(0.0, blk.bbox[1] * sy)
+            w_pt = max(24.0, (blk.bbox[2] - blk.bbox[0]) * sx)
+            h_pt = max(12.0, (blk.bbox[3] - blk.bbox[1]) * sy)
+            if btype == "Table":
+                tbl_html = block_content_to_html(blk.content)
+                if "<table" in tbl_html.lower():
+                    _add_positioned_docx_table(
+                        doc, tbl_html, x_pt=x_pt, y_pt=y_pt, w_pt=w_pt
+                    )
+                    continue
+            lines = _block_plain_lines(blk)
+            if not lines:
+                continue
+            font_pt = _estimate_box_font_pt(lines, h_pt)
+            cx_pt = x_pt + w_pt * 0.5
+            is_centered = (
+                len(lines) <= 2
+                and abs(cx_pt - doc_w_pt * 0.5) < doc_w_pt * 0.08
+                and w_pt < doc_w_pt * 0.85
+            )
+            _append_positioned_textbox(
+                anchor_para,
+                x_pt=x_pt,
+                y_pt=y_pt,
+                w_pt=w_pt,
+                h_pt=h_pt,
+                lines=lines,
+                align="center" if is_centered else "left",
+                bold=(is_centered and len(lines) == 1 and len(lines[0]) <= 48),
+                font_pt=font_pt,
+                z_index=251658240 + z_off,
+            )
+
+    dst_docx = Path(dst_docx)
+    dst_docx.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(dst_docx))
+
+
+def pages_to_xlsx_positioned(
+    pages: Iterable[OcrPage],
+    dst_xlsx: Path,
+    *,
+    sheet_title: str = "Документ",
+) -> None:
+    """Сохраняет страницы в ``.xlsx`` с координатной сеткой (колонки по X, строки по Y)."""
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    safe_title = re.sub(r"[\\/*?:\[\]]", " ", sheet_title or "Документ").strip()[:31]
+    ws.title = safe_title or "Документ"
+
+    thin = Side(style="thin", color="8A9BA8")
+    grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_fill = PatternFill("solid", start_color="EEF3F6", end_color="EEF3F6")
+
+    n_grid_cols = 12
+    for c_idx in range(1, n_grid_cols + 1):
+        ws.column_dimensions[get_column_letter(c_idx)].width = 11.5
+
+    row_cursor = 1
+    for p_idx, page in enumerate(pages):
+        if p_idx > 0:
+            row_cursor += 2
+        if not page.blocks:
+            continue
+        pw = page.width if page.width > 0 else max((b.bbox[2] for b in page.blocks), default=1000.0)
+        ph = page.height if page.height > 0 else max(
+            (b.bbox[3] for b in page.blocks), default=1414.0
+        )
+
+        # Группируем блоки по полосам Y, чтобы шапки слева/справа попали на одну строку
+        bands = _group_into_row_bands(page.blocks)
+        for band in bands:
+            table_blocks = [b for b in band if canonical_block_type(b.label) == "Table"]
+            other_blocks = [b for b in band if canonical_block_type(b.label) != "Table"]
+
+            max_band_h_pt = 18.0
+            for blk in other_blocks:
+                c0 = max(1, min(n_grid_cols, int(blk.bbox[0] * n_grid_cols / max(1.0, pw)) + 1))
+                c1 = max(c0, min(n_grid_cols, int(blk.bbox[2] * n_grid_cols / max(1.0, pw)) + 1))
+                btype = canonical_block_type(blk.label)
+                if btype == "Picture" and blk.image_bytes:
+                    xl_img = XLImage(io.BytesIO(blk.image_bytes))
+                    col_w_px = (c1 - c0 + 1) * 80.0
+                    scale = min(1.0, col_w_px / max(1.0, float(xl_img.width or 100)))
+                    xl_img.width = max(24, int(round((xl_img.width or 100) * scale)))
+                    xl_img.height = max(18, int(round((xl_img.height or 60) * scale)))
+                    if xl_img.height > 260:
+                        s2 = 260.0 / xl_img.height
+                        xl_img.width = max(24, int(round(xl_img.width * s2)))
+                        xl_img.height = 260
+                    ws.add_image(xl_img, f"{get_column_letter(c0)}{row_cursor}")
+                    max_band_h_pt = max(max_band_h_pt, xl_img.height * 72.0 / 96.0 + 6.0)
+                else:
+                    lines = _block_plain_lines(blk)
+                    if not lines:
+                        continue
+                    cell_text = "\n".join(lines)
+                    cell = ws.cell(row=row_cursor, column=c0, value=cell_text)
+                    cell.font = Font(name="Calibri", size=10)
+                    cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                    if c1 > c0:
+                        ws.merge_cells(
+                            start_row=row_cursor,
+                            start_column=c0,
+                            end_row=row_cursor,
+                            end_column=c1,
+                        )
+                    est_h = max(18.0, len(lines) * 14.0 + 6.0)
+                    box_h_est = (blk.bbox[3] - blk.bbox[1]) * 700.0 / max(1.0, ph)
+                    est_h = min(400.0, max(est_h, box_h_est))
+                    max_band_h_pt = max(max_band_h_pt, est_h)
+
+            if other_blocks:
+                ws.row_dimensions[row_cursor].height = round(min(409.0, max_band_h_pt), 1)
+                row_cursor += 1
+
+            for t_blk in table_blocks:
+                t_html = block_content_to_html(t_blk.content)
+                dp = _DocxHtmlParser()
+                dp.feed(t_html)
+                dp.close()
+                dp._flush_para()
+                tbl_pl = next((pl for k, pl in dp.blocks if k == "table"), None)
+                if tbl_pl is None:
+                    continue
+                occupied: set[tuple[int, int]] = set()
+                for r_off, row in enumerate(tbl_pl["rows"]):
+                    xl_r = row_cursor + r_off
+                    xl_c = 1
+                    row_lines = 1
+                    for cell_data in row:
+                        while (xl_r, xl_c) in occupied:
+                            xl_c += 1
+                        cs = max(1, cell_data["colspan"])
+                        rs = max(1, cell_data["rowspan"])
+                        for rr in range(xl_r, xl_r + rs):
+                            for cc in range(xl_c, xl_c + cs):
+                                occupied.add((rr, cc))
+                        raw_t = "".join(r[0] for r in cell_data["runs"]).strip()
+                        c_obj = ws.cell(row=xl_r, column=xl_c, value=raw_t)
+                        if raw_t and raw_t[0] in ("=", "+", "-", "@"):
+                            c_obj.data_type = "s"
+                            c_obj.number_format = "@"
+                        is_hdr = r_off == 0 and any(r[1] for r in cell_data["runs"])
+                        c_obj.font = Font(name="Calibri", size=9.5, bold=is_hdr)
+                        c_obj.alignment = Alignment(
+                            horizontal="left", vertical="top", wrap_text=True
+                        )
+                        if is_hdr:
+                            c_obj.fill = header_fill
+                        for rr in range(xl_r, xl_r + rs):
+                            for cc in range(xl_c, xl_c + cs):
+                                ws.cell(row=rr, column=cc).border = grid_border
+                        if cs > 1 or rs > 1:
+                            ws.merge_cells(
+                                start_row=xl_r,
+                                start_column=xl_c,
+                                end_row=xl_r + rs - 1,
+                                end_column=xl_c + cs - 1,
+                            )
+                        row_lines = max(row_lines, raw_t.count("\n") + 1)
+                        xl_c += cs
+                    rh = max(18.0, row_lines * 13.5)
+                    ws.row_dimensions[xl_r].height = round(min(220.0, rh), 1)
+                row_cursor += len(tbl_pl["rows"]) + 1
+
+    dst_xlsx = Path(dst_xlsx)
+    dst_xlsx.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(dst_xlsx))

@@ -1020,21 +1020,32 @@ def ocr_pages_to_docx(
     output: Path | None = None,
     *,
     sort_mode: str = "auto",
+    layout_mode: str = "flow",
 ) -> ConversionResult:
-    """Экспортирует размеченные вручную/автоматически страницы OCR в .docx."""
+    """Экспортирует размеченные страницы OCR в .docx (текст-блоки или поток)."""
     src = Path(source)
     dst = Path(output) if output else safe_output_path(src, ".docx")
     started = time.monotonic()
-    html_text, images_map = indra_ocr.build_export_bundle(
-        pages, title=src.stem, sort_mode=sort_mode, layout_rows=True
-    )
     dst.parent.mkdir(parents=True, exist_ok=True)
-    indra_ocr.html_to_docx(html_text, dst, images_map=images_map)
-    pic_note = f", картинок: {len(images_map)}" if images_map else ""
+    if layout_mode == "positioned":
+        indra_ocr.pages_to_docx_positioned(pages, dst)
+        n_pics = sum(
+            1 for p in pages for b in p.blocks
+            if indra_ocr.canonical_block_type(b.label) == "Picture" and b.image_bytes
+        )
+        pic_note = f", картинок: {n_pics}" if n_pics else ""
+        backend = f"indra-ocr (координатные блоки{pic_note}) → python-docx"
+    else:
+        html_text, images_map = indra_ocr.build_export_bundle(
+            pages, title=src.stem, sort_mode=sort_mode, layout_rows=True
+        )
+        indra_ocr.html_to_docx(html_text, dst, images_map=images_map)
+        pic_note = f", картинок: {len(images_map)}" if images_map else ""
+        backend = f"indra-ocr (разметка, bbox: {sort_mode}{pic_note}) → python-docx"
     return ConversionResult(
         source=src,
         output=dst,
-        backend=f"indra-ocr (разметка, bbox: {sort_mode}{pic_note}) → python-docx",
+        backend=backend,
         duration_s=time.monotonic() - started,
         warnings=[],
         ocr_applied=True,
@@ -1047,14 +1058,25 @@ def ocr_pages_to_xlsx(
     output: Path | None = None,
     *,
     sort_mode: str = "auto",
+    layout_mode: str = "flow",
     xlsx_engine: str | None = None,
     timeout: int = 180,
 ) -> ConversionResult:
-    """Экспортирует размеченные вручную/автоматически страницы OCR в .xlsx."""
+    """Экспортирует размеченные страницы OCR в .xlsx (сетка координат или поток)."""
     src = Path(source)
     dst = Path(output) if output else safe_output_path(src, ".xlsx")
-    chosen = _resolve_xlsx_engine(xlsx_engine, False)
     started = time.monotonic()
+    if layout_mode == "positioned":
+        indra_ocr.pages_to_xlsx_positioned(pages, dst, sheet_title=src.stem or "Документ")
+        return ConversionResult(
+            source=src,
+            output=dst,
+            backend="indra-ocr (координатная сетка) → openpyxl",
+            duration_s=time.monotonic() - started,
+            warnings=[],
+            ocr_applied=True,
+        )
+    chosen = _resolve_xlsx_engine(xlsx_engine, False)
     html_text, images_map = indra_ocr.build_export_bundle(
         pages, title=src.stem, sort_mode=sort_mode, layout_rows=True
     )

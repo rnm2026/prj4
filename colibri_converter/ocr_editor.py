@@ -17,6 +17,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QDialog,
     QFileDialog,
     QGraphicsItem,
@@ -51,7 +52,7 @@ _TYPE_META: dict[str, tuple[str, str, str]] = {
 _HANDLE_SIZE = 10.0
 _MIN_BOX_W = 14.0
 _MIN_BOX_H = 10.0
-_PREVIEW_DPI = 150
+_PREVIEW_DPI = indra_ocr.DEFAULT_OCR_DPI
 
 
 def _bbox_to_rect(
@@ -414,6 +415,7 @@ class _ExportWorker(QObject):
         fmt: str,
         *,
         sort_mode: str,
+        layout_mode: str,
         xlsx_engine: str,
         threads: int | None,
         model_dir: Path | str | None,
@@ -424,6 +426,7 @@ class _ExportWorker(QObject):
         self._dst = dst
         self._fmt = fmt
         self._sort_mode = sort_mode
+        self._layout_mode = layout_mode
         self._xlsx_engine = xlsx_engine
         self._threads = threads
         self._model_dir = model_dir
@@ -456,6 +459,7 @@ class _ExportWorker(QObject):
                     updated_pages,
                     self._dst,
                     sort_mode=self._sort_mode,
+                    layout_mode=self._layout_mode,
                     xlsx_engine=self._xlsx_engine,
                 )
             else:
@@ -465,6 +469,7 @@ class _ExportWorker(QObject):
                     updated_pages,
                     self._dst,
                     sort_mode=self._sort_mode,
+                    layout_mode=self._layout_mode,
                 )
         except (ConversionError, indra_ocr.IndraUnavailableError) as exc:
             self.failed.emit(str(exc))
@@ -668,6 +673,10 @@ class OcrEditorDialog(QDialog):
         del_btn.clicked.connect(self._delete_selected)
         s_lay.addWidget(del_btn)
 
+        clear_btn = QPushButton("Очистить все области")
+        clear_btn.clicked.connect(self._clear_all_regions)
+        s_lay.addWidget(clear_btn)
+
         splitter.addWidget(side)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 1)
@@ -685,6 +694,12 @@ class OcrEditorDialog(QDialog):
         self._status = QLabel("Готово.")
         self._status.setObjectName("info")
         bottom.addWidget(self._status, stretch=1)
+
+        self._layout_combo = QComboBox()
+        self._layout_combo.addItem("По координатам (текст-блоки)", "positioned")
+        self._layout_combo.addItem("Потоковый (таблицы без границ)", "flow")
+        self._layout_combo.setMinimumWidth(220)
+        bottom.addWidget(self._layout_combo)
 
         self._export_docx_btn = QPushButton("Экспорт в Word (.docx)")
         self._export_docx_btn.setObjectName("exportBtn")
@@ -880,6 +895,26 @@ class OcrEditorDialog(QDialog):
         self._refresh_list()
         self._status.setText("Область удалена.")
 
+    def _clear_all_regions(self) -> None:
+        if not self._items:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Очистить области",
+            f"Удалить все области ({len(self._items)}) на текущей странице?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        for item in self._items:
+            self._scene.removeItem(item)
+        self._items.clear()
+        if 0 <= self._page_idx < len(self._pages):
+            self._pages[self._page_idx].blocks = []
+        self._refresh_list()
+        self._status.setText("Все области на странице очищены.")
+
     # -- Фоновые операции ----------------------------------------------------
 
     def _set_busy(self, busy: bool, text: str = "") -> None:
@@ -978,6 +1013,7 @@ class OcrEditorDialog(QDialog):
             dst,
             fmt,
             sort_mode=self._ocr_sort,
+            layout_mode=self._layout_combo.currentData() or "positioned",
             xlsx_engine=self._xlsx_engine,
             threads=self._ocr_threads,
             model_dir=self._ocr_model_dir,
