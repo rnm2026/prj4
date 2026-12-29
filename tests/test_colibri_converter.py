@@ -1174,4 +1174,4 @@ def test_cli_accepts_indra_flags():
     assert args.ocr_engine == "indra"
     assert args.ocr_sort == "xycut"
     assert args.ocr_threads == 4
-    assert str(args.ocr_model_dir) == "models/indra"
+    assert args.ocr_model_dir == Path("models/indra")

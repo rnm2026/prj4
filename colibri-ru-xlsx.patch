@@ -5488,7 +5488,7 @@ index b608a39..25f265c 100644
      runtime_hooks=[],
      excludes=EXCLUDES,
 diff --git a/tests/test_colibri_converter.py b/tests/test_colibri_converter.py
-index 5baf8a5..025d100 100644
+index 5baf8a5..a0a48cf 100644
 --- a/tests/test_colibri_converter.py
 +++ b/tests/test_colibri_converter.py
 @@ -685,3 +685,493 @@ def test_rendu_isole_timeout():
@@ -5984,4 +5984,4 @@ index 5baf8a5..025d100 100644
 +    assert args.ocr_engine == "indra"
 +    assert args.ocr_sort == "xycut"
 +    assert args.ocr_threads == 4
-+    assert str(args.ocr_model_dir) == "models/indra"
++    assert args.ocr_model_dir == Path("models/indra")
