@@ -1194,7 +1194,7 @@ def test_indra_header_two_addresses_grouped_as_layout_table():
     )
     html_text, images_map = build_export_bundle([page], sort_mode="auto")
     assert images_map == {}
-    assert html_text.count('data-layout="true"') == 1
+    assert html_text.count('<table data-layout="true"') == 1
     assert "От: ООО «Альфа»" in html_text
     assert "Кому: АО «Бета»" in html_text
     assert "Москва, ул. Ленина, 1" in html_text

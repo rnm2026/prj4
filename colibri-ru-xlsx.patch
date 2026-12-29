@@ -7262,7 +7262,7 @@ index 5751175..1b69ceb 100644
 +# Без llama-server, Docker и PyTorch. Для флешки положите веса в папку models/indra рядом с exe.
 +indra-ocr
 diff --git a/tests/test_colibri_converter.py b/tests/test_colibri_converter.py
-index 5baf8a5..3892e34 100644
+index 5baf8a5..fe44855 100644
 --- a/tests/test_colibri_converter.py
 +++ b/tests/test_colibri_converter.py
 @@ -685,3 +685,642 @@ def test_rendu_isole_timeout():
@@ -7778,7 +7778,7 @@ index 5baf8a5..3892e34 100644
 +    )
 +    html_text, images_map = build_export_bundle([page], sort_mode="auto")
 +    assert images_map == {}
-+    assert html_text.count('data-layout="true"') == 1
++    assert html_text.count('<table data-layout="true"') == 1
 +    assert "От: ООО «Альфа»" in html_text
 +    assert "Кому: АО «Бета»" in html_text
 +    assert "Москва, ул. Ленина, 1" in html_text
