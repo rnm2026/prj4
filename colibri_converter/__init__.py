@@ -1,4 +1,4 @@
-"""colibri-converter — локальная конвертация DOCX <-> PDF, OCR Indra (CPU, портативно) и экспорт в Excel (.xlsx)."""
+"""colibri-converter — DOCX <-> PDF, портативный OCR Indra (CPU) и экспорт в Excel (.xlsx)."""
 
 __version__ = "0.4.1"
 

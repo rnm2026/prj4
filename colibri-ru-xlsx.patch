@@ -1,9 +1,9 @@
 diff --git a/colibri_converter/render/indra_ocr.py b/colibri_converter/render/indra_ocr.py
 new file mode 100644
-index 0000000..f033cc0
+index 0000000..c9dab50
 --- /dev/null
 +++ b/colibri_converter/render/indra_ocr.py
-@@ -0,0 +1,1205 @@
+@@ -0,0 +1,1220 @@
 +"""Портативный локальный OCR через Indra (datalab-to/indra, ONNX Runtime на CPU).
 +
 +Особенности:
@@ -27,10 +27,11 @@ index 0000000..f033cc0
 +import os
 +import re
 +import sys
++from collections.abc import Callable, Iterable
 +from dataclasses import dataclass, field
 +from html.parser import HTMLParser
 +from pathlib import Path
-+from typing import Any, Callable, Iterable
++from typing import Any
 +
 +log = logging.getLogger("colibri_converter.render.indra_ocr")
 +
@@ -39,6 +40,7 @@ index 0000000..f033cc0
 +)
 +OCR_SORT_MODES: tuple[str, ...] = ("auto", "row", "xycut", "indra")
 +DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
++DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 +
 +_SAFE_TAGS: frozenset[str] = frozenset(
 +    {
@@ -165,8 +167,9 @@ index 0000000..f033cc0
 +    dst_dir: Path | str,
 +    *,
 +    repo_id: str = DEFAULT_MODEL_REPO,
++    revision: str = DEFAULT_MODEL_REVISION,
 +) -> Path:
-+    """Скачивает ONNX-модели Indra в локальную папку (для подготовки флешки)."""
++    """Скачивает ONNX-модели Indra (закреплённая ревизия) в локальную папку для флешки."""
 +    try:
 +        from huggingface_hub import snapshot_download
 +    except ImportError as exc:
@@ -175,7 +178,7 @@ index 0000000..f033cc0
 +        ) from exc
 +    target = Path(dst_dir).resolve()
 +    target.mkdir(parents=True, exist_ok=True)
-+    snapshot_download(repo_id=repo_id, local_dir=str(target))
++    snapshot_download(repo_id=repo_id, revision=revision, local_dir=str(target))
 +    return target
 +
 +
@@ -814,7 +817,10 @@ index 0000000..f033cc0
 +
 +    for kind, payload in parser.blocks:
 +        if kind == "para":
-+            para = doc.add_heading("", level=payload["level"]) if payload["level"] else doc.add_paragraph()
++            if payload["level"]:
++                para = doc.add_heading("", level=payload["level"])
++            else:
++                para = doc.add_paragraph()
 +            for text, bold, italic, underline in payload["runs"]:
 +                if not text:
 +                    continue
@@ -855,7 +861,10 @@ index 0000000..f033cc0
 +                pass
 +            for r_idx, c_idx, rs, cs, cell_data in placements:
 +                top_left = tbl.cell(r_idx, c_idx)
-+                cell = top_left.merge(tbl.cell(r_idx + rs - 1, c_idx + cs - 1)) if (rs > 1 or cs > 1) else top_left
++                if rs > 1 or cs > 1:
++                    cell = top_left.merge(tbl.cell(r_idx + rs - 1, c_idx + cs - 1))
++                else:
++                    cell = top_left
 +                para = cell.paragraphs[0]
 +                for text, bold, italic, underline in cell_data["runs"]:
 +                    if not text:
@@ -882,7 +891,8 @@ index 0000000..f033cc0
 +def _page_from_dict(data: dict[str, Any], index: int) -> OcrPage:
 +    width = float(data.get("width") or 0.0)
 +    height = float(data.get("height") or 0.0)
-+    if (width <= 0 or height <= 0) and isinstance(data.get("image_bbox"), list) and len(data["image_bbox"]) >= 4:
++    img_bbox = data.get("image_bbox")
++    if (width <= 0 or height <= 0) and isinstance(img_bbox, list) and len(img_bbox) >= 4:
 +        width = float(data["image_bbox"][2])
 +        height = float(data["image_bbox"][3])
 +
@@ -956,7 +966,9 @@ index 0000000..f033cc0
 +            content = str(getattr(b, "html", None) or getattr(b, "text", "") or "")
 +            conf = float(getattr(b, "confidence", None) or getattr(b, "conf", None) or 1.0)
 +            ro = int(getattr(b, "reading_order", pos))
-+        blocks.append(OcrBlock(label=label, bbox=bbox, content=content, confidence=conf, reading_order=ro))
++        blocks.append(
++            OcrBlock(label=label, bbox=bbox, content=content, confidence=conf, reading_order=ro)
++        )
 +
 +    if not blocks:
 +        for pos, line in enumerate(getattr(page_obj, "lines", None) or []):
@@ -967,8 +979,11 @@ index 0000000..f033cc0
 +            else:
 +                bbox = _normalize_bbox(getattr(line, "box", None) or getattr(line, "bbox", None))
 +                txt = str(getattr(line, "text", "") or "")
-+                conf = float(getattr(line, "conf", None) or getattr(line, "confidence", None) or 1.0)
-+            blocks.append(OcrBlock(label="Text", bbox=bbox, content=txt, confidence=conf, reading_order=pos))
++                raw_conf = getattr(line, "conf", None) or getattr(line, "confidence", None)
++                conf = float(raw_conf or 1.0)
++            blocks.append(
++                OcrBlock(label="Text", bbox=bbox, content=txt, confidence=conf, reading_order=pos)
++            )
 +
 +    width = float(getattr(page_obj, "width", 0.0) or 0.0)
 +    height = float(getattr(page_obj, "height", 0.0) or 0.0)
@@ -2142,10 +2157,10 @@ index 0000000..0163615
 +    wb.save(str(dst))
 diff --git a/colibri_converter/render/html_writer.py b/colibri_converter/render/html_writer.py
 new file mode 100644
-index 0000000..aa36297
+index 0000000..54ee016
 --- /dev/null
 +++ b/colibri_converter/render/html_writer.py
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,736 @@
 +"""Рендерер DocModel -> Office HTML и парсер HTML -> XLSX (openpyxl).
 +
 +Используется в режиме «DOCX -> HTML -> Excel»:
@@ -2696,7 +2711,10 @@ index 0000000..aa36297
 +            if self._cur_table is not None and self._cur_row["cells"]:
 +                self._cur_table["rows"].append(self._cur_row)
 +            self._cur_row = None
-+        elif t in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "div") and self._cur_para is not None:
++        elif (
++            t in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "div")
++            and self._cur_para is not None
++        ):
 +            txt = "".join(self._cur_para["parts"]).strip()
 +            if txt:
 +                self.blocks.append(("para", self._cur_para))
@@ -3796,7 +3814,7 @@ index 10163bd..cc7ee70 100644
 +        raise RuntimeError("Конвертация HTML → Excel не создала корректный файл.") from None
 +    return _read_warnings(warnings_path)
 diff --git a/colibri_converter/engine.py b/colibri_converter/engine.py
-index 8e98300..6f83fdd 100644
+index 8e98300..9fb278c 100644
 --- a/colibri_converter/engine.py
 +++ b/colibri_converter/engine.py
 @@ -18,6 +18,7 @@ import zipfile
@@ -4006,7 +4024,7 @@ index 8e98300..6f83fdd 100644
                  )
  
          staging = tmp_path / "out.docx"
-@@ -920,17 +1066,415 @@ def pdf_to_docx(
+@@ -920,17 +1066,418 @@ def pdf_to_docx(
  
  # --------------------------------------------------------------------------
  
@@ -4413,7 +4431,10 @@ index 8e98300..6f83fdd 100644
 +        )
 +    if ext == ".docx":
 +        if target_fmt == "xlsx":
-+            for k in ("pdfa", "ocr", "ocr_lang", "ocr_engine", "ocr_sort", "ocr_threads", "ocr_model_dir", "pages"):
++            for k in (
++                "pdfa", "ocr", "ocr_lang", "ocr_engine",
++                "ocr_sort", "ocr_threads", "ocr_model_dir", "pages",
++            ):
 +                kwargs.pop(k, None)
 +            return docx_to_xlsx(source, output, **kwargs)
 +        for k in (
@@ -4429,12 +4450,12 @@ index 8e98300..6f83fdd 100644
 +        f"Ожидается: {', '.join(sorted(SUPPORTED_INPUT))}"
      )
 diff --git a/colibri_converter/__init__.py b/colibri_converter/__init__.py
-index b940643..aa8945a 100644
+index b940643..04858cc 100644
 --- a/colibri_converter/__init__.py
 +++ b/colibri_converter/__init__.py
 @@ -1,11 +1,39 @@
 -"""colibri-converter — conversion souveraine DOCX <-> PDF, hors-ligne et auditable."""
-+"""colibri-converter — локальная конвертация DOCX <-> PDF, OCR Indra (CPU, портативно) и экспорт в Excel (.xlsx)."""
++"""colibri-converter — DOCX <-> PDF, портативный OCR Indra (CPU) и экспорт в Excel (.xlsx)."""
 +
  __version__ = "0.4.1"
  
@@ -4492,7 +4513,7 @@ index 01773fb..d2571c6 100644
  
  # --------------------------------------------------------------------------
 diff --git a/colibri_converter/gui.py b/colibri_converter/gui.py
-index 435325f..db22acd 100644
+index 435325f..cac20e9 100644
 --- a/colibri_converter/gui.py
 +++ b/colibri_converter/gui.py
 @@ -1,4 +1,4 @@
@@ -4768,7 +4789,7 @@ index 435325f..db22acd 100644
          self.setStyleSheet(STYLESHEET)
  
          ratio = self.devicePixelRatioF() or 1.0
-@@ -256,29 +302,109 @@ class MainWindow(QWidget):
+@@ -256,29 +302,110 @@ class MainWindow(QWidget):
          root.addWidget(self.dropzone)
  
          actions = QHBoxLayout()
@@ -4879,11 +4900,12 @@ index 435325f..db22acd 100644
 -            "Le fichier converti est enregistré à côté de l'original. "
 -            "Aucune donnée ne quitte votre ordinateur."
 +            "Готовый файл сохраняется рядом с исходным. "
-+            "Все операции выполняются локально (портативно с флешки при наличии models\indra) — данные не покидают компьютер."
++            r"Все операции выполняются локально (портативно с флешки: models\indra) "
++            "— данные не покидают компьютер."
          )
          footer.setObjectName("footer")
          footer.setWordWrap(True)
-@@ -287,7 +413,7 @@ class MainWindow(QWidget):
+@@ -287,7 +414,7 @@ class MainWindow(QWidget):
          if initial:
              self.start(initial)
  
@@ -4892,7 +4914,7 @@ index 435325f..db22acd 100644
  
      def _build_header(self, ratio: float) -> QHBoxLayout:
          header = QHBoxLayout()
-@@ -307,19 +433,29 @@ class MainWindow(QWidget):
+@@ -307,19 +434,29 @@ class MainWindow(QWidget):
          text.addWidget(title)
          text.addWidget(tagline)
          header.addLayout(text)
@@ -4925,7 +4947,7 @@ index 435325f..db22acd 100644
          )
          if paths:
              self.start([Path(p) for p in paths])
-@@ -329,23 +465,34 @@ class MainWindow(QWidget):
+@@ -329,23 +466,34 @@ class MainWindow(QWidget):
              return
          if self._thread is not None:
              QMessageBox.information(
@@ -4966,7 +4988,7 @@ index 435325f..db22acd 100644
          self._thread.finished.connect(self._worker.deleteLater)
          self._worker.progress.connect(self._on_progress)
          self._worker.file_done.connect(self.output.append)
-@@ -355,13 +502,12 @@ class MainWindow(QWidget):
+@@ -355,13 +503,12 @@ class MainWindow(QWidget):
  
      def _on_progress(self, index: int, total: int, name: str) -> None:
          self.progress.setValue(index - 1)
@@ -4983,7 +5005,7 @@ index 435325f..db22acd 100644
          self._teardown()
          if self._closing:
              self.close()
-@@ -370,7 +516,7 @@ class MainWindow(QWidget):
+@@ -370,7 +517,7 @@ class MainWindow(QWidget):
          if self._thread is not None:
              self._thread.quit()
              if not self._thread.wait(10_000):
@@ -4992,7 +5014,7 @@ index 435325f..db22acd 100644
              self._thread.deleteLater()
          self._thread = None
          self._worker = None
-@@ -379,19 +525,19 @@ class MainWindow(QWidget):
+@@ -379,19 +526,19 @@ class MainWindow(QWidget):
          if self._worker is None:
              event.accept()
              return
@@ -5017,7 +5039,7 @@ index 435325f..db22acd 100644
          and Path(a).suffix.lower() in SUPPORTED_INPUT
      ]
      app = QApplication.instance() or QApplication(argv)
-@@ -400,7 +546,6 @@ def run(argv: list[str] | None = None) -> int:
+@@ -400,7 +547,6 @@ def run(argv: list[str] | None = None) -> int:
      font = QFont()
      font.setPointSize(10)
      app.setFont(font)
@@ -5025,7 +5047,7 @@ index 435325f..db22acd 100644
      window = MainWindow(initial)
      window.show()
      _install_sigint(app, window)
-@@ -408,31 +553,18 @@ def run(argv: list[str] | None = None) -> int:
+@@ -408,31 +554,18 @@ def run(argv: list[str] | None = None) -> int:
  
  
  def _install_sigint(app: QApplication, window: MainWindow) -> None:
@@ -5063,7 +5085,7 @@ index 435325f..db22acd 100644
          window.close()
          if window.isHidden() or not window.isVisible():
              app.quit()
-@@ -441,13 +573,9 @@ def _install_sigint(app: QApplication, window: MainWindow) -> None:
+@@ -441,13 +574,9 @@ def _install_sigint(app: QApplication, window: MainWindow) -> None:
          try:
              signal.signal(sig, handler)
          except (ValueError, OSError, AttributeError) as exc:
@@ -5080,7 +5102,7 @@ index 435325f..db22acd 100644
 -    app._sigint_timer = heartbeat  # empêche la collecte du timer
 +    app._sigint_timer = heartbeat  # сохраняем ссылку от сборки мусора
 diff --git a/colibri_converter/cli.py b/colibri_converter/cli.py
-index 79e1e16..da46533 100644
+index 79e1e16..5d1983e 100644
 --- a/colibri_converter/cli.py
 +++ b/colibri_converter/cli.py
 @@ -1,40 +1,138 @@
@@ -5245,7 +5267,7 @@ index 79e1e16..da46533 100644
      return p
  
  
-@@ -50,49 +148,66 @@ def _collect(inputs: list[Path]) -> list[Path]:
+@@ -50,49 +148,67 @@ def _collect(inputs: list[Path]) -> list[Path]:
                  if found.is_file() and found.suffix.lower() in exts:
                      files.append(found)
                      if len(files) >= MAX_BATCH:
@@ -5271,7 +5293,8 @@ index 79e1e16..da46533 100644
 +    elif output_format == "docx":
 +        ext = ".docx"
 +    else:
-+        ext = ".docx" if (src.suffix.lower() == ".pdf" or src.suffix.lower() in IMAGE_INPUT) else ".pdf"
++        low = src.suffix.lower()
++        ext = ".docx" if (low == ".pdf" or low in IMAGE_INPUT) else ".pdf"
      if overwrite:
          return outdir / (src.stem + ext)
 -    # Par défaut, jamais d'écrasement : même règle que l'interface graphique.
@@ -5328,7 +5351,7 @@ index 79e1e16..da46533 100644
  
  
  def main(argv: list[str] | None = None) -> int:
-@@ -101,18 +216,17 @@ def main(argv: list[str] | None = None) -> int:
+@@ -101,18 +217,17 @@ def main(argv: list[str] | None = None) -> int:
          level=logging.DEBUG if args.verbose else logging.WARNING,
          format="%(levelname)s %(name)s: %(message)s",
      )
@@ -5351,7 +5374,7 @@ index 79e1e16..da46533 100644
          with ProcessPoolExecutor(max_workers=args.jobs) as pool:
              for _, ok, msg in pool.map(_one, files, [args] * len(files)):
                  print(msg)
-@@ -123,14 +237,12 @@ def main(argv: list[str] | None = None) -> int:
+@@ -123,14 +238,12 @@ def main(argv: list[str] | None = None) -> int:
              print(msg)
              failures += not ok
  

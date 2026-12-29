@@ -1465,7 +1465,10 @@ def convert(
         )
     if ext == ".docx":
         if target_fmt == "xlsx":
-            for k in ("pdfa", "ocr", "ocr_lang", "ocr_engine", "ocr_sort", "ocr_threads", "ocr_model_dir", "pages"):
+            for k in (
+                "pdfa", "ocr", "ocr_lang", "ocr_engine",
+                "ocr_sort", "ocr_threads", "ocr_model_dir", "pages",
+            ):
                 kwargs.pop(k, None)
             return docx_to_xlsx(source, output, **kwargs)
         for k in (

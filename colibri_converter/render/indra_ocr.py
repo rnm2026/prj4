@@ -21,10 +21,11 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 log = logging.getLogger("colibri_converter.render.indra_ocr")
 
@@ -33,6 +34,7 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 )
 OCR_SORT_MODES: tuple[str, ...] = ("auto", "row", "xycut", "indra")
 DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
+DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 
 _SAFE_TAGS: frozenset[str] = frozenset(
     {
@@ -159,8 +161,9 @@ def download_portable_models(
     dst_dir: Path | str,
     *,
     repo_id: str = DEFAULT_MODEL_REPO,
+    revision: str = DEFAULT_MODEL_REVISION,
 ) -> Path:
-    """Скачивает ONNX-модели Indra в локальную папку (для подготовки флешки)."""
+    """Скачивает ONNX-модели Indra (закреплённая ревизия) в локальную папку для флешки."""
     try:
         from huggingface_hub import snapshot_download
     except ImportError as exc:
@@ -169,7 +172,7 @@ def download_portable_models(
         ) from exc
     target = Path(dst_dir).resolve()
     target.mkdir(parents=True, exist_ok=True)
-    snapshot_download(repo_id=repo_id, local_dir=str(target))
+    snapshot_download(repo_id=repo_id, revision=revision, local_dir=str(target))
     return target
 
 
@@ -808,7 +811,10 @@ def html_to_docx(html_text: str, dst_docx: Path) -> None:
 
     for kind, payload in parser.blocks:
         if kind == "para":
-            para = doc.add_heading("", level=payload["level"]) if payload["level"] else doc.add_paragraph()
+            if payload["level"]:
+                para = doc.add_heading("", level=payload["level"])
+            else:
+                para = doc.add_paragraph()
             for text, bold, italic, underline in payload["runs"]:
                 if not text:
                     continue
@@ -849,7 +855,10 @@ def html_to_docx(html_text: str, dst_docx: Path) -> None:
                 pass
             for r_idx, c_idx, rs, cs, cell_data in placements:
                 top_left = tbl.cell(r_idx, c_idx)
-                cell = top_left.merge(tbl.cell(r_idx + rs - 1, c_idx + cs - 1)) if (rs > 1 or cs > 1) else top_left
+                if rs > 1 or cs > 1:
+                    cell = top_left.merge(tbl.cell(r_idx + rs - 1, c_idx + cs - 1))
+                else:
+                    cell = top_left
                 para = cell.paragraphs[0]
                 for text, bold, italic, underline in cell_data["runs"]:
                     if not text:
@@ -876,7 +885,8 @@ def html_to_docx(html_text: str, dst_docx: Path) -> None:
 def _page_from_dict(data: dict[str, Any], index: int) -> OcrPage:
     width = float(data.get("width") or 0.0)
     height = float(data.get("height") or 0.0)
-    if (width <= 0 or height <= 0) and isinstance(data.get("image_bbox"), list) and len(data["image_bbox"]) >= 4:
+    img_bbox = data.get("image_bbox")
+    if (width <= 0 or height <= 0) and isinstance(img_bbox, list) and len(img_bbox) >= 4:
         width = float(data["image_bbox"][2])
         height = float(data["image_bbox"][3])
 
@@ -950,7 +960,9 @@ def _page_from_obj(page_obj: Any, index: int) -> OcrPage:
             content = str(getattr(b, "html", None) or getattr(b, "text", "") or "")
             conf = float(getattr(b, "confidence", None) or getattr(b, "conf", None) or 1.0)
             ro = int(getattr(b, "reading_order", pos))
-        blocks.append(OcrBlock(label=label, bbox=bbox, content=content, confidence=conf, reading_order=ro))
+        blocks.append(
+            OcrBlock(label=label, bbox=bbox, content=content, confidence=conf, reading_order=ro)
+        )
 
     if not blocks:
         for pos, line in enumerate(getattr(page_obj, "lines", None) or []):
@@ -961,8 +973,11 @@ def _page_from_obj(page_obj: Any, index: int) -> OcrPage:
             else:
                 bbox = _normalize_bbox(getattr(line, "box", None) or getattr(line, "bbox", None))
                 txt = str(getattr(line, "text", "") or "")
-                conf = float(getattr(line, "conf", None) or getattr(line, "confidence", None) or 1.0)
-            blocks.append(OcrBlock(label="Text", bbox=bbox, content=txt, confidence=conf, reading_order=pos))
+                raw_conf = getattr(line, "conf", None) or getattr(line, "confidence", None)
+                conf = float(raw_conf or 1.0)
+            blocks.append(
+                OcrBlock(label="Text", bbox=bbox, content=txt, confidence=conf, reading_order=pos)
+            )
 
     width = float(getattr(page_obj, "width", 0.0) or 0.0)
     height = float(getattr(page_obj, "height", 0.0) or 0.0)

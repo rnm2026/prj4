@@ -548,7 +548,10 @@ class _HtmlTableParser(HTMLParser):
             if self._cur_table is not None and self._cur_row["cells"]:
                 self._cur_table["rows"].append(self._cur_row)
             self._cur_row = None
-        elif t in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "div") and self._cur_para is not None:
+        elif (
+            t in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "div")
+            and self._cur_para is not None
+        ):
             txt = "".join(self._cur_para["parts"]).strip()
             if txt:
                 self.blocks.append(("para", self._cur_para))

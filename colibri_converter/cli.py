@@ -165,7 +165,8 @@ def _target(src: Path, outdir: Path, overwrite: bool, output_format: str) -> Pat
     elif output_format == "docx":
         ext = ".docx"
     else:
-        ext = ".docx" if (src.suffix.lower() == ".pdf" or src.suffix.lower() in IMAGE_INPUT) else ".pdf"
+        low = src.suffix.lower()
+        ext = ".docx" if (low == ".pdf" or low in IMAGE_INPUT) else ".pdf"
     if overwrite:
         return outdir / (src.stem + ext)
     return safe_output_path(src, ext, outdir)
