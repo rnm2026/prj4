@@ -864,6 +864,87 @@ def _resolve_ocr_engine(ocr_engine: str | None) -> str:
     return eng
 
 
+def _materialize_html_for_excel_com(
+    html_text: str,
+    images_map: indra_ocr.ImageMap,
+    tmp_dir: Path,
+) -> str:
+    """Заменяет маркеры картинок на локальные PNG-файлы для импорта через Excel COM."""
+    if not images_map:
+        return html_text
+    out = html_text
+    for idx, (token, (img_bytes, w_px, _h_px)) in enumerate(images_map.items()):
+        img_file = tmp_dir / f"img_{idx}.png"
+        img_file.write_bytes(img_bytes)
+        uri = img_file.as_uri()
+        w_attr = f" width=\"{max(24, min(420, int(w_px)))}\"" if w_px else ""
+        out = out.replace(token, f"<img src=\"{uri}\"{w_attr} alt=\"\">")
+    return out
+
+
+def _export_html_bundle_to_xlsx(
+    source: Path,
+    output: Path,
+    html_text: str,
+    images_map: indra_ocr.ImageMap,
+    *,
+    ocr_sort: str,
+    xlsx_engine: str,
+    timeout: int,
+    warnings: list[str],
+    started: float,
+    backend_prefix: str = "indra-ocr CPU",
+) -> ConversionResult:
+    from .render import html_writer, office_html
+
+    with tempfile.TemporaryDirectory(prefix="pdfconv_indra_") as tmp:
+        tmp_dir = Path(tmp)
+        inter_html = tmp_dir / "indra.html"
+        produced = tmp_dir / "output.xlsx"
+
+        if xlsx_engine == "office_html":
+            if os.name != "nt":
+                raise ConversionError(
+                    "Режим Microsoft Office доступен только в Windows."
+                )
+            com_html = _materialize_html_for_excel_com(html_text, images_map, tmp_dir)
+            inter_html.write_text(com_html, encoding="utf-8")
+            if not office_html.excel_html_to_xlsx(inter_html, produced, timeout=timeout):
+                raise ConversionError(
+                    "Microsoft Excel недоступен через COM для импорта HTML от Indra."
+                )
+            backend = f"{backend_prefix} (bbox: {ocr_sort}) → Excel COM"
+        else:
+            inter_html.write_text(html_text, encoding="utf-8")
+            used_excel = False
+            if xlsx_engine == "auto" and os.name == "nt" and not images_map:
+                used_excel = office_html.excel_html_to_xlsx(
+                    inter_html, produced, timeout=timeout
+                )
+            if used_excel:
+                backend = f"{backend_prefix} (bbox: {ocr_sort}) → Excel COM"
+            else:
+                html_writer.html_to_xlsx(
+                    inter_html,
+                    produced,
+                    sheet_title=source.stem or "Документ",
+                    images_map=images_map,
+                )
+                backend = f"{backend_prefix} (bbox: {ocr_sort}) → openpyxl"
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(produced), str(output))
+
+    return ConversionResult(
+        source=source,
+        output=output,
+        backend=backend,
+        duration_s=time.monotonic() - started,
+        warnings=warnings,
+        ocr_applied=True,
+    )
+
+
 def _run_indra_to_docx(
     source: Path,
     output: Path,
@@ -875,7 +956,7 @@ def _run_indra_to_docx(
     started: float,
 ) -> ConversionResult:
     try:
-        html_text, _num_pages, warnings = indra_ocr.ocr_to_html(
+        html_text, images_map, _num_pages, warnings = indra_ocr.ocr_to_export(
             source,
             title=source.stem,
             pages=pages,
@@ -886,7 +967,7 @@ def _run_indra_to_docx(
     except indra_ocr.IndraUnavailableError as exc:
         raise ConversionError(str(exc)) from None
     output.parent.mkdir(parents=True, exist_ok=True)
-    indra_ocr.html_to_docx(html_text, output)
+    indra_ocr.html_to_docx(html_text, output, images_map=images_map)
     return ConversionResult(
         source=source,
         output=output,
@@ -909,10 +990,8 @@ def _run_indra_to_xlsx(
     timeout: int,
     started: float,
 ) -> ConversionResult:
-    from .render import html_writer, office_html
-
     try:
-        html_text, _num_pages, warnings = indra_ocr.ocr_to_html(
+        html_text, images_map, _num_pages, warnings = indra_ocr.ocr_to_export(
             source,
             title=source.stem,
             pages=pages,
@@ -922,46 +1001,74 @@ def _run_indra_to_xlsx(
         )
     except indra_ocr.IndraUnavailableError as exc:
         raise ConversionError(str(exc)) from None
-
-    with tempfile.TemporaryDirectory(prefix="pdfconv_indra_") as tmp:
-        inter_html = Path(tmp) / "indra.html"
-        produced = Path(tmp) / "output.xlsx"
-        inter_html.write_text(html_text, encoding="utf-8")
-
-        if xlsx_engine == "office_html":
-            if os.name != "nt":
-                raise ConversionError(
-                    "Режим Microsoft Office доступен только в Windows."
-                )
-            if not office_html.excel_html_to_xlsx(inter_html, produced, timeout=timeout):
-                raise ConversionError(
-                    "Microsoft Excel недоступен через COM для импорта HTML от Indra."
-                )
-            backend = f"indra-ocr CPU (bbox: {ocr_sort}) → Excel COM"
-        else:
-            used_excel = False
-            if xlsx_engine == "auto" and os.name == "nt":
-                used_excel = office_html.excel_html_to_xlsx(
-                    inter_html, produced, timeout=timeout
-                )
-            if used_excel:
-                backend = f"indra-ocr CPU (bbox: {ocr_sort}) → Excel COM"
-            else:
-                html_writer.html_to_xlsx(
-                    inter_html, produced, sheet_title=source.stem or "Документ"
-                )
-                backend = f"indra-ocr CPU (bbox: {ocr_sort}) → openpyxl"
-
-        output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(produced), str(output))
-
-    return ConversionResult(
-        source=source,
-        output=output,
-        backend=backend,
-        duration_s=time.monotonic() - started,
+    return _export_html_bundle_to_xlsx(
+        source,
+        output,
+        html_text,
+        images_map,
+        ocr_sort=ocr_sort,
+        xlsx_engine=xlsx_engine,
+        timeout=timeout,
         warnings=warnings,
+        started=started,
+    )
+
+
+def ocr_pages_to_docx(
+    source: Path,
+    pages: list[indra_ocr.OcrPage],
+    output: Path | None = None,
+    *,
+    sort_mode: str = "auto",
+) -> ConversionResult:
+    """Экспортирует размеченные вручную/автоматически страницы OCR в .docx."""
+    src = Path(source)
+    dst = Path(output) if output else safe_output_path(src, ".docx")
+    started = time.monotonic()
+    html_text, images_map = indra_ocr.build_export_bundle(
+        pages, title=src.stem, sort_mode=sort_mode, layout_rows=True
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    indra_ocr.html_to_docx(html_text, dst, images_map=images_map)
+    pic_note = f", картинок: {len(images_map)}" if images_map else ""
+    return ConversionResult(
+        source=src,
+        output=dst,
+        backend=f"indra-ocr (разметка, bbox: {sort_mode}{pic_note}) → python-docx",
+        duration_s=time.monotonic() - started,
+        warnings=[],
         ocr_applied=True,
+    )
+
+
+def ocr_pages_to_xlsx(
+    source: Path,
+    pages: list[indra_ocr.OcrPage],
+    output: Path | None = None,
+    *,
+    sort_mode: str = "auto",
+    xlsx_engine: str | None = None,
+    timeout: int = 180,
+) -> ConversionResult:
+    """Экспортирует размеченные вручную/автоматически страницы OCR в .xlsx."""
+    src = Path(source)
+    dst = Path(output) if output else safe_output_path(src, ".xlsx")
+    chosen = _resolve_xlsx_engine(xlsx_engine, False)
+    started = time.monotonic()
+    html_text, images_map = indra_ocr.build_export_bundle(
+        pages, title=src.stem, sort_mode=sort_mode, layout_rows=True
+    )
+    return _export_html_bundle_to_xlsx(
+        src,
+        dst,
+        html_text,
+        images_map,
+        ocr_sort=sort_mode,
+        xlsx_engine=chosen,
+        timeout=timeout,
+        warnings=[],
+        started=started,
+        backend_prefix="indra-ocr (разметка)",
     )
 
 def pdf_to_docx(

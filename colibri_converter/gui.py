@@ -386,6 +386,14 @@ class MainWindow(QWidget):
         self.ocr_sort_combo.setMinimumWidth(195)
         ocr_row.addWidget(self.ocr_sort_combo)
 
+        self.preview_btn = QPushButton("Превью и разметка…")
+        self.preview_btn.setToolTip(
+            "Открыть страницу для проверки и ручной коррекции рамок "
+            "(Текст / Таблица / Картинка) перед экспортом в Word или Excel"
+        )
+        self.preview_btn.clicked.connect(self.open_ocr_editor)
+        ocr_row.addWidget(self.preview_btn)
+
         ocr_row.addStretch()
         root.addLayout(ocr_row)
 
@@ -460,6 +468,27 @@ class MainWindow(QWidget):
         )
         if paths:
             self.start([Path(p) for p in paths])
+
+    def open_ocr_editor(self) -> None:
+        from .ocr_editor import OcrEditorDialog
+        from .render.indra_ocr import IMAGE_EXTENSIONS
+
+        exts = " ".join(f"*{e}" for e in sorted(IMAGE_EXTENSIONS | {".pdf"}))
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выберите PDF или скан для предпросмотра и разметки",
+            "",
+            f"PDF и изображения ({exts})",
+        )
+        if not path:
+            return
+        dlg = OcrEditorDialog(
+            Path(path),
+            parent=self,
+            ocr_sort=self.ocr_sort_combo.currentData() or "auto",
+            xlsx_engine=self.xlsx_engine_combo.currentData() or "builtin",
+        )
+        dlg.exec()
 
     def start(self, files: list[Path]) -> None:
         if not files:

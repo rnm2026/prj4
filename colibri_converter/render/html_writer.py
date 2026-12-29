@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import html
+import io
 import re
 from html.parser import HTMLParser
 from pathlib import Path
@@ -443,6 +444,75 @@ def _parse_font_family(raw: str | None) -> str:
     return first or _DEFAULT_FONT_NAME
 
 
+_IMG_TOKEN_RE = re.compile(r"\[\[COLIBRI_IMG_\d+\]\]")
+_PAGE_CONTENT_WIDTH_PT = 480.0
+
+
+def _parse_pct(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*%\s*$", raw)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val if 0.0 < val <= 100.0 else None
+
+
+def _extract_img_tokens(
+    text: str,
+    images_map: dict[str, tuple[bytes, float, float]] | None,
+) -> tuple[str, list[tuple[bytes, float, float]]]:
+    if not text or not images_map:
+        return text, []
+    found: list[tuple[bytes, float, float]] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        entry = images_map.get(tok)
+        if entry is not None:
+            found.append(entry)
+        return ""
+
+    cleaned = _IMG_TOKEN_RE.sub(_repl, text).strip()
+    return cleaned, found
+
+
+def _attach_xl_images(
+    ws,
+    xl_r: int,
+    xl_c: int,
+    images: list[tuple[bytes, float, float]],
+    *,
+    max_width_pt: float,
+) -> float:
+    if not images:
+        return 0.0
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.utils import get_column_letter as _col_letter
+
+    anchor = f"{_col_letter(xl_c)}{xl_r}"
+    max_w_px = max(48.0, max_width_pt * 96.0 / 72.0)
+    total_h_pt = 0.0
+    for img_bytes, w_px, h_px in images:
+        if not img_bytes:
+            continue
+        xl_img = XLImage(io.BytesIO(img_bytes))
+        src_w = float(w_px or xl_img.width or 120.0)
+        src_h = float(h_px or xl_img.height or 60.0)
+        scale = min(1.0, max_w_px / max(1.0, src_w))
+        disp_w = max(24, int(round(src_w * scale)))
+        disp_h = max(18, int(round(src_h * scale)))
+        if disp_h > 360:
+            s2 = 360.0 / disp_h
+            disp_w = max(24, int(round(disp_w * s2)))
+            disp_h = 360
+        xl_img.width = disp_w
+        xl_img.height = disp_h
+        ws.add_image(xl_img, anchor)
+        total_h_pt += disp_h * 72.0 / 96.0 + 6.0
+    return total_h_pt
+
+
 class _HtmlTableParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -484,7 +554,9 @@ class _HtmlTableParser(HTMLParser):
         if t == "table":
             self._in_table += 1
             if self._in_table == 1:
-                self._cur_table = {"col_widths": [], "rows": []}
+                raw_style = ad.get("style", "").replace(" ", "").lower()
+                is_layout = ad.get("data-layout") == "true" or "border:none" in raw_style
+                self._cur_table = {"col_widths": [], "rows": [], "layout": is_layout}
             return
         if self._in_table == 1 and self._cur_table is not None:
             if t == "col":
@@ -502,7 +574,9 @@ class _HtmlTableParser(HTMLParser):
                     rs = max(1, int(ad.get("rowspan") or 1))
                 except ValueError:
                     rs = 1
-                w = _css_len_to_pt(css.get("width") or ad.get("width"))
+                raw_w = css.get("width") or ad.get("width")
+                w = _css_len_to_pt(raw_w)
+                w_pct = _parse_pct(raw_w)
                 cell_style = dict(css)
                 if t == "th":
                     cell_style.setdefault("font-weight", "bold")
@@ -510,6 +584,7 @@ class _HtmlTableParser(HTMLParser):
                     "colspan": cs,
                     "rowspan": rs,
                     "width_pt": w,
+                    "width_pct": w_pct,
                     "style": cell_style,
                     "text_parts": [],
                     "text_styles": [],
@@ -606,6 +681,7 @@ def html_to_xlsx(
     dst_xlsx: Path,
     *,
     sheet_title: str = "Документ",
+    images_map: dict[str, tuple[bytes, float, float]] | None = None,
 ) -> None:
     """Преобразует HTML (от Word или html_writer) в стилизованный .xlsx через openpyxl."""
     raw = html_path.read_text(encoding="utf-8", errors="replace")
@@ -624,6 +700,7 @@ def html_to_xlsx(
     for kind, data in parser.blocks:
         if kind == "table":
             tbl = data
+            is_layout = bool(tbl.get("layout"))
             occupied: set[tuple[int, int]] = set()
             if row_cursor > 1:
                 row_cursor += 1
@@ -640,8 +717,11 @@ def html_to_xlsx(
                     for rr in range(xl_r, xl_r + rs):
                         for cc in range(xl_c, xl_c + cs):
                             occupied.add((rr, cc))
-                    if cell["width_pt"] and cs == 1:
-                        col_widths_pt[xl_c] = max(col_widths_pt.get(xl_c, 0.0), cell["width_pt"])
+                    eff_w_pt = cell["width_pt"]
+                    if eff_w_pt is None and cell.get("width_pct"):
+                        eff_w_pt = _PAGE_CONTENT_WIDTH_PT * cell["width_pct"] / 100.0
+                    if eff_w_pt and cs == 1:
+                        col_widths_pt[xl_c] = max(col_widths_pt.get(xl_c, 0.0), eff_w_pt)
 
                     css = dict(cell["style"])
                     for st in cell["text_styles"]:
@@ -649,7 +729,8 @@ def html_to_xlsx(
                             if k in st and k not in css:
                                 css[k] = st[k]
 
-                    text = "".join(cell["text_parts"]).replace("\t", "    ").strip()
+                    raw_text = "".join(cell["text_parts"]).replace("\t", "    ").strip()
+                    text, cell_imgs = _extract_img_tokens(raw_text, images_map)
                     xl_cell = ws.cell(row=xl_r, column=xl_c)
                     num_val, num_fmt = _parse_numeric(text)
                     if num_val is not None:
@@ -668,7 +749,8 @@ def html_to_xlsx(
                     h_align = (css.get("text-align") or "left").lower()
                     if h_align not in ("left", "center", "right", "justify"):
                         h_align = "left"
-                    v_raw = (css.get("vertical-align") or "middle").lower()
+                    v_default = "top" if is_layout else "middle"
+                    v_raw = (css.get("vertical-align") or v_default).lower()
                     v_align = "center" if v_raw in ("middle", "center") else (
                         "top" if v_raw == "top" else "bottom"
                     )
@@ -678,13 +760,14 @@ def html_to_xlsx(
 
                     bg = _css_color_to_hex(css.get("background-color") or css.get("background"))
                     fill = PatternFill("solid", start_color=bg, end_color=bg) if bg else None
-                    border = _html_style_to_border(css)
+                    border = Border() if is_layout else _html_style_to_border(css)
                     for rr in range(xl_r, xl_r + rs):
                         for cc in range(xl_c, xl_c + cs):
                             target = ws.cell(row=rr, column=cc)
                             if fill is not None:
                                 target.fill = fill
-                            target.border = border
+                            if not is_layout or border != Border():
+                                target.border = border
                     if cs > 1 or rs > 1:
                         ws.merge_cells(
                             start_row=xl_r,
@@ -692,11 +775,15 @@ def html_to_xlsx(
                             end_row=xl_r + rs - 1,
                             end_column=xl_c + cs - 1,
                         )
-                    w_pt = cell["width_pt"] or col_widths_pt.get(xl_c, _DEFAULT_COL_WIDTH_PT)
-                    est_h = max(
-                        est_h,
-                        _estimate_row_height_pt(text, w_pt, float(font.size or 11.0)) / rs,
+                    w_pt = eff_w_pt or col_widths_pt.get(xl_c, _DEFAULT_COL_WIDTH_PT)
+                    img_h_pt = _attach_xl_images(
+                        ws, xl_r, xl_c, cell_imgs, max_width_pt=max(48.0, w_pt - 8.0)
                     )
+                    txt_h_pt = (
+                        _estimate_row_height_pt(text, w_pt, float(font.size or 11.0))
+                        if text else 0.0
+                    )
+                    est_h = max(est_h, (txt_h_pt + img_h_pt) / rs)
                     xl_c += cs
                 dim = ws.row_dimensions[xl_r]
                 dim.height = round(min(_MAX_ROW_HEIGHT_PT, est_h), 1)
@@ -707,8 +794,9 @@ def html_to_xlsx(
 
         elif kind == "para":
             p = data
-            txt = "".join(p["parts"]).replace("\t", "    ").strip()
-            if not txt:
+            raw_txt = "".join(p["parts"]).replace("\t", "    ").strip()
+            txt, para_imgs = _extract_img_tokens(raw_txt, images_map)
+            if not txt and not para_imgs:
                 continue
             css = dict(p["style"])
             for st in p["styles"]:
@@ -723,8 +811,16 @@ def html_to_xlsx(
             if h_align not in ("left", "center", "right", "justify"):
                 h_align = "left"
             xl_cell.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
+            img_h_pt = _attach_xl_images(
+                ws, row_cursor, 1, para_imgs, max_width_pt=_PAGE_CONTENT_WIDTH_PT
+            )
+            txt_h_pt = (
+                _estimate_row_height_pt(txt, _PAGE_CONTENT_WIDTH_PT, float(font.size or 11.0))
+                if txt else 0.0
+            )
             dim = ws.row_dimensions[row_cursor]
-            dim.height = _estimate_row_height_pt(txt, 480.0, float(font.size or 11.0))
+            total_h = max(_MIN_ROW_HEIGHT_PT, txt_h_pt + img_h_pt)
+            dim.height = round(min(_MAX_ROW_HEIGHT_PT, total_h), 1)
             row_cursor += 1
 
     for c_idx in range(1, max_cols + 1):

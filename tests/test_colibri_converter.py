@@ -1175,3 +1175,152 @@ def test_cli_accepts_indra_flags():
     assert args.ocr_sort == "xycut"
     assert args.ocr_threads == 4
     assert args.ocr_model_dir == Path("models/indra")
+
+
+def test_indra_header_two_addresses_grouped_as_layout_table():
+    from colibri_converter.render.indra_ocr import OcrBlock, OcrPage, build_export_bundle
+
+    page = OcrPage(
+        index=0,
+        width=600.0,
+        height=800.0,
+        blocks=[
+            OcrBlock("Text", (40, 40, 250, 60), "От: ООО «Альфа»", reading_order=0),
+            OcrBlock("Text", (340, 40, 560, 60), "Кому: АО «Бета»", reading_order=1),
+            OcrBlock("Text", (40, 64, 250, 82), "Москва, ул. Ленина, 1", reading_order=2),
+            OcrBlock("Text", (340, 64, 560, 82), "СПб, Невский пр., 10", reading_order=3),
+            OcrBlock("Text", (40, 140, 560, 165), "Уважаемые коллеги!", reading_order=4),
+        ],
+    )
+    html_text, images_map = build_export_bundle([page], sort_mode="auto")
+    assert images_map == {}
+    assert html_text.count('data-layout="true"') == 1
+    assert "От: ООО «Альфа»" in html_text
+    assert "Кому: АО «Бета»" in html_text
+    assert "Москва, ул. Ленина, 1" in html_text
+    assert "СПб, Невский пр., 10" in html_text
+    assert "Уважаемые коллеги!" in html_text
+    td_split = html_text.split("<td ")
+    assert len(td_split) == 3
+    assert "От: ООО «Альфа»" in td_split[1]
+    assert "Москва, ул. Ленина, 1" in td_split[1]
+    assert "Кому: АО «Бета»" in td_split[2]
+    assert "СПб, Невский пр., 10" in td_split[2]
+
+
+def test_indra_picture_token_and_manual_regions(tmp_path):
+    import io
+
+    from colibri_converter.render.indra_ocr import (
+        OcrBlock,
+        OcrPage,
+        apply_manual_regions,
+        build_export_bundle,
+    )
+
+    PIL_Image = pytest.importorskip("PIL.Image")
+    img_path = tmp_path / "doc.png"
+    PIL_Image.new("RGB", (600, 400), "white").save(img_path)
+
+    page = OcrPage(index=0, width=600.0, height=400.0, blocks=[])
+    kept = OcrBlock("Text", (20, 20, 280, 50), "Неизменённый текст", modified=False)
+    to_pic = OcrBlock("Text", (400, 20, 560, 120), "", modified=True)
+    to_pic.label = "Picture"
+    new_tbl = OcrBlock("Table", (20, 150, 560, 300), "", modified=True)
+
+    called_crops: list[str] = []
+
+    def fake_runner(crop_path, **_kwargs):
+        called_crops.append(Path(crop_path).name)
+        return [
+            OcrPage(
+                index=0,
+                width=540.0,
+                height=150.0,
+                blocks=[
+                    OcrBlock("Text", (10, 10, 180, 30), "Товар"),
+                    OcrBlock("Text", (250, 10, 350, 30), "Цена"),
+                    OcrBlock("Text", (10, 50, 180, 70), "Яблоки"),
+                    OcrBlock("Text", (250, 50, 350, 70), "150"),
+                ],
+            )
+        ]
+
+    updated = apply_manual_regions(
+        img_path,
+        page,
+        [kept, to_pic, new_tbl],
+        runner=fake_runner,
+    )
+    assert len(called_crops) == 1
+    assert len(updated.blocks) == 3
+    assert updated.blocks[0].content == "Неизменённый текст"
+    assert updated.blocks[1].label == "Picture"
+    assert updated.blocks[1].image_bytes is not None
+    assert updated.blocks[2].label == "Table"
+    assert "<table" in updated.blocks[2].content
+
+    html_text, images_map = build_export_bundle([updated], sort_mode="auto")
+    assert len(images_map) == 1
+    tok = next(iter(images_map))
+    assert tok in html_text
+    raw_png, _w, _h = images_map[tok]
+    with PIL_Image.open(io.BytesIO(raw_png)) as im:
+        assert im.width > 10 and im.height > 10
+
+
+def test_indra_export_layout_and_picture_to_docx_and_xlsx(tmp_path):
+    import io
+
+    from colibri_converter.engine import ocr_pages_to_docx, ocr_pages_to_xlsx
+    from colibri_converter.render.indra_ocr import OcrBlock, OcrPage
+
+    PIL_Image = pytest.importorskip("PIL.Image")
+    docx = pytest.importorskip("docx")
+    openpyxl = pytest.importorskip("openpyxl")
+
+    buf = io.BytesIO()
+    PIL_Image.new("RGB", (80, 40), (74, 147, 168)).save(buf, format="PNG")
+    logo_bytes = buf.getvalue()
+
+    src = tmp_path / "letter.png"
+    src.write_bytes(logo_bytes)
+
+    page = OcrPage(
+        index=0,
+        width=600.0,
+        height=800.0,
+        blocks=[
+            OcrBlock("Picture", (40, 20, 140, 80), "", image_bytes=logo_bytes),
+            OcrBlock("Text", (300, 20, 560, 80), "ООО «Колибри»"),
+            OcrBlock("Text", (40, 120, 260, 160), "Адрес слева"),
+            OcrBlock("Text", (340, 120, 560, 160), "Адрес справа"),
+            OcrBlock(
+                "Table",
+                (40, 220, 560, 340),
+                '<table><tr><th>Наименование</th><th>Сумма</th></tr>'
+                '<tr><td>Услуга</td><td>2500</td></tr></table>',
+            ),
+        ],
+    )
+
+    out_docx = tmp_path / "out.docx"
+    ocr_pages_to_docx(src, [page], out_docx)
+    d = docx.Document(str(out_docx))
+    assert len(d.tables) == 3
+    assert len(d.inline_shapes) == 1
+    assert "ООО «Колибри»" in d.tables[0].cell(0, 1).text
+    assert "Адрес слева" in d.tables[1].cell(0, 0).text
+    assert "Адрес справа" in d.tables[1].cell(0, 1).text
+    assert d.tables[2].cell(1, 0).text == "Услуга"
+
+    out_xlsx = tmp_path / "out.xlsx"
+    ocr_pages_to_xlsx(src, [page], out_xlsx)
+    wb = openpyxl.load_workbook(str(out_xlsx))
+    ws = wb.active
+    assert len(ws._images) == 1
+    vals = [c.value for row in ws.iter_rows() for c in row if c.value is not None]
+    assert "ООО «Колибри»" in vals
+    assert "Адрес слева" in vals
+    assert "Адрес справа" in vals
+    assert 2500 in vals

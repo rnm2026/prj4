@@ -3,12 +3,14 @@
 Особенности:
 - Работает 100% офлайн на обычном CPU (без ``llama-server``, Docker, PyTorch и GPU).
 - Автоматически ищет локальные веса ONNX в ``models/indra`` или ``models`` рядом с
-  ``colibri-converter.exe`` (идеально для запуска с флешки без записи в ``%USERPROFILE%``).
-- Пересортировывает блоки по координатам ``bbox`` (``row`` / ``xycut`` / ``auto``),
-  не трогая содержимое HTML-таблиц ``<table>...</table>``.
-- Конвертирует результат (блоки/Markdown + HTML-таблицы) напрямую в ``.xlsx``
-  (через ``html_writer.html_to_xlsx``) и в ``.docx`` (через ``python-docx``).
-- Ленивый импорт: сам Colibri работает даже если ``indra-ocr`` не установлен.
+  ``colibri-converter.exe`` (режим запуска с флешки без записи в ``%USERPROFILE%``).
+- Пересортировывает блоки по ``bbox`` и объединяет соседние блоки одной полосы
+  (например, два адреса слева и справа в шапке или логотип + реквизиты)
+  в невидимую макетную таблицу без рамок — корректно и в Word, и в Excel.
+- Автоматически вырезает области ``Picture`` (логотипы, рисунки, печати) из страницы
+  и встраивает их прямо в ``.docx`` и ``.xlsx``.
+- Поддерживает ручную коррекцию областей (текст / таблица / картинка) с точечным
+  пере-распознаванием только изменённых фрагментов.
 """
 
 from __future__ import annotations
@@ -16,11 +18,13 @@ from __future__ import annotations
 import html
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import os
 import re
 import sys
+import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -33,8 +37,11 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 )
 OCR_SORT_MODES: tuple[str, ...] = ("auto", "row", "xycut", "indra")
+BLOCK_TYPES: tuple[str, ...] = ("Text", "Table", "Picture")
 DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
 DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
+IMG_TOKEN_PREFIX = "[[COLIBRI_IMG_"
+IMG_TOKEN_RE = re.compile(r"\[\[COLIBRI_IMG_(\d+)\]\]")
 
 _SAFE_TAGS: frozenset[str] = frozenset(
     {
@@ -49,9 +56,13 @@ _DROP_CONTENT_TAGS: frozenset[str] = frozenset(
 )
 _VOID_TAGS: frozenset[str] = frozenset({"br", "col"})
 _SAFE_ATTRS: frozenset[str] = frozenset(
-    {"colspan", "rowspan", "align", "valign", "width", "height", "style"}
+    {"colspan", "rowspan", "align", "valign", "width", "height", "style", "data-layout"}
 )
 _DANGEROUS_CSS_RE = re.compile(r"(url\s*\(|expression\s*\(|javascript\s*:|@import)", re.I)
+_DANGEROUS_BLOCK_RE = re.compile(
+    r"<(script|style|iframe|object|embed|noscript)\b[^>]*>.*?</\1\s*>",
+    re.I | re.S,
+)
 _HTML_BLOCK_RE = re.compile(r"(<table\b.*?</table>)", re.I | re.S)
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _MD_UL_RE = re.compile(r"^[-*+]\s+(.*)$")
@@ -68,7 +79,10 @@ p { margin: 0 0 6pt 0; }
 table { border-collapse: collapse; margin: 6pt 0; }
 td, th { border: 0.5pt solid #8A9BA8; padding: 3pt 5pt; vertical-align: top; }
 th { font-weight: bold; background-color: #EEF3F6; }
+table[data-layout="true"] td { border: none; background: transparent; padding: 2pt 6pt; }
 """
+
+ImageMap = dict[str, tuple[bytes, float, float]]
 
 
 class IndraUnavailableError(RuntimeError):
@@ -77,13 +91,15 @@ class IndraUnavailableError(RuntimeError):
 
 @dataclass
 class OcrBlock:
-    """Один блок страницы, распознанный Indra."""
+    """Один блок страницы, распознанный Indra или отредактированный вручную."""
 
     label: str
     bbox: tuple[float, float, float, float]
     content: str
     confidence: float = 1.0
     reading_order: int = 0
+    image_bytes: bytes | None = None
+    modified: bool = False
 
 
 @dataclass
@@ -95,6 +111,16 @@ class OcrPage:
     height: float
     blocks: list[OcrBlock] = field(default_factory=list)
     markdown: str = ""
+
+
+def canonical_block_type(label: str) -> str:
+    """Приводит метку блока Indra к одному из трёх типов: Text / Table / Picture."""
+    low = (label or "").strip().lower()
+    if "table" in low:
+        return "Table"
+    if any(k in low for k in ("picture", "figure", "image", "photo", "logo", "stamp")):
+        return "Picture"
+    return "Text"
 
 
 def is_available() -> bool:
@@ -122,7 +148,6 @@ def _dir_has_onnx(path: Path) -> bool:
 
 
 def _app_base_dirs() -> list[Path]:
-    """Базовые директории поиска портативных моделей (рядом с exe и в корне проекта)."""
     dirs: list[Path] = []
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
@@ -143,13 +168,7 @@ def _app_base_dirs() -> list[Path]:
 
 
 def find_portable_model_dir(explicit: Path | str | None = None) -> Path | None:
-    """Ищет папку с локальными ONNX-моделями Indra для полностью офлайн-работы.
-
-    Порядок поиска:
-    1. Явно переданный ``explicit`` (или ``--ocr-model-dir``).
-    2. Переменная окружения ``INDRA_OCR_MODEL_DIR``.
-    3. ``<папка exe>/models/indra``, ``<папка exe>/models``, ``<корень проекта>/models/indra``.
-    """
+    """Ищет папку с локальными ONNX-моделями Indra для полностью офлайн-работы."""
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
@@ -187,7 +206,6 @@ def download_portable_models(
 
 
 def _normalize_bbox(raw_bbox: Any, polygon: Any = None) -> tuple[float, float, float, float]:
-    """Приводит ``bbox`` / ``box`` / ``polygon`` к корректному кортежу ``(x0, y0, x1, y1)``."""
     if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
         try:
             x0, y0, x1, y1 = (float(v) for v in raw_bbox)
@@ -216,14 +234,103 @@ def _effective_threads(threads: int | None) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Пересортировка блоков по координатам bbox
+# Работа с изображениями страниц и вырезкой картинок (логотипы / печати)
 # ---------------------------------------------------------------------------
 
 
-def _sort_row_bands(blocks: list[OcrBlock]) -> list[OcrBlock]:
-    """Сортирует блоки сверху вниз по полосам строк, внутри полосы — слева направо."""
-    if len(blocks) <= 1:
-        return list(blocks)
+def count_source_pages(source: Path) -> int:
+    """Возвращает количество страниц в PDF или многостраничном изображении."""
+    src = Path(source)
+    ext = src.suffix.lower()
+    if ext == ".pdf":
+        import fitz
+
+        with fitz.open(src) as doc:
+            return len(doc)
+    if ext in IMAGE_EXTENSIONS:
+        from PIL import Image
+
+        with Image.open(src) as im:
+            return max(1, int(getattr(im, "n_frames", 1)))
+    return 0
+
+
+def render_page_image(source: Path, page_index: int = 0, *, dpi: int = 200) -> Any:
+    """Рендерит страницу PDF или открывает изображение в формате ``PIL.Image`` RGB."""
+    from PIL import Image, ImageOps
+
+    src = Path(source)
+    ext = src.suffix.lower()
+    if ext == ".pdf":
+        import fitz
+
+        zoom = max(72, min(400, int(dpi))) / 72.0
+        with fitz.open(src) as doc:
+            page = doc[max(0, min(page_index, len(doc) - 1))]
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    if ext in IMAGE_EXTENSIONS:
+        with Image.open(src) as im:
+            n_frames = max(1, int(getattr(im, "n_frames", 1)))
+            if n_frames > 1:
+                im.seek(max(0, min(page_index, n_frames - 1)))
+            return ImageOps.exif_transpose(im.convert("RGB")).copy()
+    raise ValueError(f"Формат {ext or '(без расширения)'} не поддерживается.")
+
+
+def crop_block_png(
+    page_image: Any,
+    bbox: tuple[float, float, float, float],
+    page_width: float = 0.0,
+    page_height: float = 0.0,
+) -> bytes | None:
+    """Вырезает область ``bbox`` из изображения страницы и возвращает байты PNG."""
+    if page_image is None:
+        return None
+    img_w, img_h = page_image.size
+    if img_w <= 0 or img_h <= 0:
+        return None
+    sx = (img_w / page_width) if page_width > 0 else 1.0
+    sy = (img_h / page_height) if page_height > 0 else 1.0
+    x0 = max(0, min(img_w - 1, int(round(bbox[0] * sx))))
+    y0 = max(0, min(img_h - 1, int(round(bbox[1] * sy))))
+    x1 = max(x0 + 1, min(img_w, int(round(bbox[2] * sx))))
+    y1 = max(y0 + 1, min(img_h, int(round(bbox[3] * sy))))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    cropped = page_image.crop((x0, y0, x1, y1))
+    buf = io.BytesIO()
+    cropped.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def populate_picture_crops(source: Path, pages: list[OcrPage], *, dpi: int = 200) -> None:
+    """Заполняет ``image_bytes`` для всех блоков ``Picture`` из исходного PDF/изображения."""
+    for page in pages:
+        need = [b for b in page.blocks if canonical_block_type(b.label) == "Picture"]
+        if not need:
+            continue
+        try:
+            img = render_page_image(source, page.index, dpi=dpi)
+        except Exception as exc:
+            log.debug("Не удалось отрендерить страницу %d для картинок: %s", page.index, exc)
+            continue
+        for blk in need:
+            if blk.image_bytes is None:
+                blk.image_bytes = crop_block_png(img, blk.bbox, page.width, page.height)
+
+
+# ---------------------------------------------------------------------------
+# Пересортировка блоков по bbox и группировка в горизонтальные полосы (макет)
+# ---------------------------------------------------------------------------
+
+
+def _group_into_row_bands(blocks: list[OcrBlock]) -> list[list[OcrBlock]]:
+    """Группирует блоки в горизонтальные полосы, внутри полосы — слева направо."""
+    if not blocks:
+        return []
+    if len(blocks) == 1:
+        return [list(blocks)]
 
     ordered = sorted(blocks, key=lambda b: (b.bbox[1], b.bbox[0]))
     heights = sorted(max(1.0, b.bbox[3] - b.bbox[1]) for b in ordered)
@@ -241,14 +348,15 @@ def _sort_row_bands(blocks: list[OcrBlock]) -> list[OcrBlock]:
         overlap = min(band_bot, y1) - max(band_top, y0)
         same_band = False
         if overlap > 0:
-            if overlap >= 0.45 * min(h, band_h):
+            if overlap >= 0.40 * min(h, band_h):
                 same_band = True
         elif abs(y0 - band_top) <= min(median_h * 0.35, 10.0):
             same_band = True
 
-        if same_band and (blk.label.lower() == "table" or current[-1].label.lower() == "table"):
-            if abs(y0 - band_top) > median_h * 0.5:
-                same_band = False
+        # Полноценные таблицы данных не склеиваем в одну полосу с обычными блоками
+        cur_has_tbl = any(canonical_block_type(x.label) == "Table" for x in current)
+        if same_band and (canonical_block_type(blk.label) == "Table" or cur_has_tbl):
+            same_band = False
 
         if same_band:
             current.append(blk)
@@ -260,12 +368,16 @@ def _sort_row_bands(blocks: list[OcrBlock]) -> list[OcrBlock]:
             band_top, band_bot = y0, y1
 
     bands.append(current)
-
-    result: list[OcrBlock] = []
     for band in bands:
         band.sort(key=lambda b: (b.bbox[0], b.bbox[1]))
-        result.extend(band)
-    return result
+    return bands
+
+
+def _sort_row_bands(blocks: list[OcrBlock]) -> list[OcrBlock]:
+    out: list[OcrBlock] = []
+    for band in _group_into_row_bands(blocks):
+        out.extend(band)
+    return out
 
 
 def _find_cuts_with_gaps(
@@ -273,7 +385,6 @@ def _find_cuts_with_gaps(
     *,
     min_gap: float,
 ) -> list[tuple[float, float]]:
-    """Находит пары ``(coord, gap_width)`` пустых промежутков между интервалами."""
     if len(intervals) < 2:
         return []
     sorted_iv = sorted(intervals, key=lambda iv: (iv[0], iv[1]))
@@ -293,7 +404,6 @@ def _find_cuts(intervals: list[tuple[float, float]], *, min_gap: float) -> list[
 
 
 def _has_multicolumn_structure(blocks: list[OcrBlock], page_width: float) -> bool:
-    """Определяет, содержит ли страница явную многоколоночную вёрстку."""
     if len(blocks) < 4 or page_width <= 0:
         return False
 
@@ -329,7 +439,6 @@ def _xycut_sort(
     min_x_gap: float,
     depth: int = 0,
 ) -> list[OcrBlock]:
-    """Рекурсивный XY-cut: приоритет колонкам, затем самый широкий горизонтальный зазор."""
     if len(blocks) <= 1 or depth > 12:
         return _sort_row_bands(blocks)
 
@@ -415,8 +524,69 @@ def sort_blocks_by_bbox(
     return _xycut_sort(items, min_y_gap=min_y_gap, min_x_gap=min_x_gap)
 
 
+def _are_side_by_side_columns(band: list[OcrBlock], page_width: float) -> bool:
+    """Проверяет, образуют ли блоки в полосе соседние колонки (адреса, логотип+текст)."""
+    if len(band) < 2:
+        return False
+    # Таблицы оставляем верхнеуровневыми, чтобы вложенный <table> не терялся в DOCX/XLSX.
+    if any(canonical_block_type(b.label) == "Table" for b in band):
+        return False
+    min_gap = max(8.0, page_width * 0.012) if page_width > 0 else 8.0
+    for left, right in zip(band, band[1:], strict=False):
+        if right.bbox[0] - left.bbox[2] < min_gap:
+            return False
+    return True
+
+
+def _merge_stacked_band_clusters(
+    blocks: list[OcrBlock],
+    page_width: float,
+) -> list[list[list[OcrBlock]]]:
+    """Группирует блоки в строки, а подряд идущие 2-колоночные строки (шапки адресов) —
+    в одну общую макетную таблицу с колонками [левые блоки | правые блоки]."""
+    bands = _group_into_row_bands(blocks)
+    if not bands:
+        return []
+
+    out: list[list[list[OcrBlock]]] = []
+    i = 0
+    while i < len(bands):
+        band = bands[i]
+        if not _are_side_by_side_columns(band, page_width):
+            out.extend([[b]] for b in band)
+            i += 1
+            continue
+
+        # Пробуем объединить подряд идущие строки с одинаковым числом колонок (адреса по строкам)
+        n_cols = len(band)
+        col_buckets: list[list[OcrBlock]] = [[b] for b in band]
+        j = i + 1
+        while j < len(bands):
+            nxt = bands[j]
+            if len(nxt) != n_cols or not _are_side_by_side_columns(nxt, page_width):
+                break
+            prev_bot = max(b.bbox[3] for col in col_buckets for b in col)
+            nxt_top = min(b.bbox[1] for b in nxt)
+            # Не склеиваем, если между полосами большой разрыв (разные разделы страницы)
+            if nxt_top - prev_bot > 32.0:
+                break
+            aligned = all(
+                abs(nxt[k].bbox[0] - col_buckets[k][0].bbox[0]) < max(35.0, page_width * 0.06)
+                for k in range(n_cols)
+            )
+            if not aligned:
+                break
+            for k in range(n_cols):
+                col_buckets[k].append(nxt[k])
+            j += 1
+
+        out.append(col_buckets)
+        i = j
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Преобразование Markdown / HTML-блоков Indra в безопасный HTML
+# Преобразование Markdown / HTML-блоков Indra в безопасный HTML + images_map
 # ---------------------------------------------------------------------------
 
 
@@ -427,8 +597,6 @@ def _clean_style_attr(style: str) -> str:
 
 
 class _BlockHtmlSanitizer(HTMLParser):
-    """Удаляет небезопасные теги/атрибуты и нормализует списки в абзацы."""
-
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
@@ -518,7 +686,6 @@ class _BlockHtmlSanitizer(HTMLParser):
 
 
 def sanitize_block_html(raw_html: str) -> str:
-    """Очищает HTML-фрагмент от опасных тегов/скриптов, сохраняя таблицы."""
     if not raw_html:
         return ""
     parser = _BlockHtmlSanitizer()
@@ -532,6 +699,10 @@ def sanitize_block_html(raw_html: str) -> str:
     return cleaned
 
 
+def _strip_dangerous_blocks(text: str) -> str:
+    return _DANGEROUS_BLOCK_RE.sub("", text)
+
+
 def _inline_md_to_html(text: str) -> str:
     escaped = html.escape(text, quote=False)
     escaped = _MD_BOLD_RE.sub(lambda m: f"<b>{m.group(1) or m.group(2)}</b>", escaped)
@@ -540,7 +711,6 @@ def _inline_md_to_html(text: str) -> str:
 
 
 def _markdown_chunk_to_html(chunk: str, *, label: str = "Text") -> list[str]:
-    """Преобразует фрагмент Markdown/текста Indra (без ``<table>``) в HTML-блоки."""
     out: list[str] = []
     label_low = (label or "").lower()
     is_header_label = "header" in label_low or "title" in label_low
@@ -570,11 +740,9 @@ def _markdown_chunk_to_html(chunk: str, *, label: str = "Text") -> list[str]:
 
 
 def block_content_to_html(raw: str, *, label: str = "Text") -> str:
-    """Преобразует содержимое блока Indra (HTML-таблицы, HTML или Markdown) в чистый HTML."""
     if not raw or not raw.strip():
         return ""
     stripped = raw.strip()
-    # Если блок уже содержит HTML-таблицу — режем на текстовые куски и <table>
     if _HTML_BLOCK_RE.search(stripped):
         parts: list[str] = []
         for piece in _HTML_BLOCK_RE.split(stripped):
@@ -588,26 +756,156 @@ def block_content_to_html(raw: str, *, label: str = "Text") -> str:
                 parts.extend(_markdown_chunk_to_html(_strip_dangerous_blocks(piece), label=label))
         return "\n".join(parts)
 
-    # Сначала вырезаем потенциально опасные теги вместе с их телом
     stripped = _strip_dangerous_blocks(stripped).strip()
     if not stripped:
         return ""
-
-    # Если это HTML-блок (<p>, <h1>, <ul>, <div>, <b>...) — санитизируем напрямую
     if re.search(r"<\s*/?\s*(p|h[1-6]|div|ul|ol|li|b|i|strong|em)\b", stripped, re.I):
         return sanitize_block_html(stripped)
-
     return "\n".join(_markdown_chunk_to_html(stripped, label=label))
 
 
-_DANGEROUS_BLOCK_RE = re.compile(
-    r"<(script|style|iframe|object|embed|noscript)\b[^>]*>.*?</\1\s*>",
-    re.I | re.S,
-)
+def _render_single_block(blk: OcrBlock, images_map: ImageMap) -> str:
+    if canonical_block_type(blk.label) == "Picture":
+        if blk.image_bytes:
+            token = f"{IMG_TOKEN_PREFIX}{len(images_map)}]]"
+            w = max(12.0, blk.bbox[2] - blk.bbox[0])
+            h = max(12.0, blk.bbox[3] - blk.bbox[1])
+            images_map[token] = (blk.image_bytes, w, h)
+            return f"<p>{token}</p>"
+        return ""
+    return block_content_to_html(blk.content, label=blk.label)
 
 
-def _strip_dangerous_blocks(text: str) -> str:
-    return _DANGEROUS_BLOCK_RE.sub("", text)
+def _blocks_to_html_with_layout(
+    blocks: list[OcrBlock],
+    page_width: float,
+    images_map: ImageMap,
+    *,
+    layout_rows: bool = True,
+) -> list[str]:
+    """Превращает список блоков в HTML, группируя парные блоки в макетную таблицу без границ."""
+    if not layout_rows:
+        parts: list[str] = []
+        for blk in blocks:
+            frag = _render_single_block(blk, images_map)
+            if frag:
+                parts.append(frag)
+        return parts
+
+    clusters = _merge_stacked_band_clusters(blocks, page_width)
+    out: list[str] = []
+    for cols in clusters:
+        if len(cols) == 1:
+            for blk in cols[0]:
+                frag = _render_single_block(blk, images_map)
+                if frag:
+                    out.append(frag)
+            continue
+
+        # 2+ колонки на одной полосе -> невидимая макетная таблица (левый/правый адрес и т.п.)
+        col_widths: list[float] = []
+        for col in cols:
+            x0 = min(b.bbox[0] for b in col)
+            x1 = max(b.bbox[2] for b in col)
+            col_widths.append(max(20.0, x1 - x0))
+        total_w = sum(col_widths) or 1.0
+
+        cell_htmls: list[str] = []
+        for col, cw in zip(cols, col_widths, strict=True):
+            inner_parts: list[str] = []
+            for blk in col:
+                frag = _render_single_block(blk, images_map)
+                if frag:
+                    inner_parts.append(frag)
+            inner_text = "<br>".join(
+                re.sub(r"</?(p|div|h[1-6])\b[^>]*>", "", p).strip()
+                for p in inner_parts
+                if p.strip()
+            )
+            pct = round(cw * 100.0 / total_w, 1)
+            cell_htmls.append(
+                f'<td style="border:none;vertical-align:top;width:{pct}%">{inner_text}</td>'
+            )
+
+        out.append(
+            '<table data-layout="true" style="border:none;border-collapse:collapse;width:100%">'
+            f'<tr>{"".join(cell_htmls)}</tr></table>'
+        )
+    return out
+
+
+def build_export_bundle(
+    pages: Iterable[OcrPage],
+    *,
+    title: str = "Документ",
+    sort_mode: str = "auto",
+    layout_rows: bool = True,
+) -> tuple[str, ImageMap]:
+    """Возвращает ``(html_text, images_map)`` с учётом 2-колоночных шапок и картинок."""
+    images_map: ImageMap = {}
+    body_parts: list[str] = []
+    chosen_sort = (sort_mode or "auto").strip().lower()
+
+    for p_idx, page in enumerate(pages):
+        if p_idx > 0:
+            body_parts.append('<p style="color:#7C919E"> </p>')
+
+        if chosen_sort == "indra" and page.markdown.strip() and not any(
+            canonical_block_type(b.label) == "Picture" and b.image_bytes for b in page.blocks
+        ):
+            converted = block_content_to_html(page.markdown)
+            if converted:
+                body_parts.append(converted)
+            continue
+
+        if page.blocks:
+            use_layout = layout_rows and chosen_sort != "xycut"
+            if chosen_sort in ("auto", "row") and not _has_multicolumn_structure(
+                page.blocks, page.width
+            ):
+                body_parts.extend(
+                    _blocks_to_html_with_layout(
+                        page.blocks,
+                        page.width,
+                        images_map,
+                        layout_rows=layout_rows,
+                    )
+                )
+            else:
+                ordered = sort_blocks_by_bbox(
+                    page.blocks,
+                    page.width,
+                    page.height,
+                    mode=chosen_sort,
+                )
+                body_parts.extend(
+                    _blocks_to_html_with_layout(
+                        ordered,
+                        page.width,
+                        images_map,
+                        layout_rows=use_layout,
+                    )
+                )
+        elif page.markdown.strip():
+            converted = block_content_to_html(page.markdown)
+            if converted:
+                body_parts.append(converted)
+
+    safe_title = html.escape(title or "Документ", quote=False)
+    html_text = (
+        "<!DOCTYPE html>\n"
+        '<html lang="ru">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        f"<title>{safe_title}</title>\n"
+        f"<style>{_DEFAULT_HTML_STYLE}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        + "\n".join(body_parts)
+        + "\n</body>\n"
+        "</html>\n"
+    )
+    return html_text, images_map
 
 
 def pages_to_html(
@@ -617,57 +915,12 @@ def pages_to_html(
     sort_mode: str = "auto",
 ) -> str:
     """Собирает чистый HTML из распознанных страниц Indra с сортировкой по ``bbox``."""
-    body_parts: list[str] = []
-    chosen_sort = (sort_mode or "auto").strip().lower()
-
-    for p_idx, page in enumerate(pages):
-        if p_idx > 0:
-            body_parts.append('<p style="color:#7C919E"> </p>')
-
-        # В режиме "indra" при наличии готового Markdown сохраняем авторский порядок Indra
-        if chosen_sort == "indra" and page.markdown.strip():
-            converted = block_content_to_html(page.markdown)
-            if converted:
-                body_parts.append(converted)
-            continue
-
-        if page.blocks:
-            ordered = sort_blocks_by_bbox(
-                page.blocks,
-                page.width,
-                page.height,
-                mode=chosen_sort,
-            )
-            for blk in ordered:
-                if blk.label.lower() in ("picture", "figure", "image") and not blk.content.strip():
-                    continue
-                converted = block_content_to_html(blk.content, label=blk.label)
-                if converted:
-                    body_parts.append(converted)
-        elif page.markdown.strip():
-            converted = block_content_to_html(page.markdown)
-            if converted:
-                body_parts.append(converted)
-
-    safe_title = html.escape(title or "Документ", quote=False)
-    body_html = "\n".join(body_parts)
-    return (
-        "<!DOCTYPE html>\n"
-        '<html lang="ru">\n'
-        "<head>\n"
-        '<meta charset="utf-8">\n'
-        f"<title>{safe_title}</title>\n"
-        f"<style>{_DEFAULT_HTML_STYLE}</style>\n"
-        "</head>\n"
-        "<body>\n"
-        f"{body_html}\n"
-        "</body>\n"
-        "</html>\n"
-    )
+    html_text, _images = build_export_bundle(pages, title=title, sort_mode=sort_mode)
+    return html_text
 
 
 # ---------------------------------------------------------------------------
-# Прямой экспорт HTML -> DOCX (python-docx, с colspan / rowspan)
+# Прямой экспорт HTML + images_map -> DOCX (python-docx, с макетом и картинками)
 # ---------------------------------------------------------------------------
 
 
@@ -677,7 +930,7 @@ class _DocxHtmlParser(HTMLParser):
         self.blocks: list[tuple[str, Any]] = []
         self._in_ignored = 0
         self._in_table = 0
-        self._cur_table: list[list[dict[str, Any]]] | None = None
+        self._cur_table: dict[str, Any] | None = None
         self._cur_row: list[dict[str, Any]] | None = None
         self._cur_cell: dict[str, Any] | None = None
         self._cur_para: dict[str, Any] | None = None
@@ -714,7 +967,11 @@ class _DocxHtmlParser(HTMLParser):
             self._flush_para()
             self._in_table += 1
             if self._in_table == 1:
-                self._cur_table = []
+                style = ad.get("style", "").lower()
+                is_layout = ad.get("data-layout") == "true" or "border:none" in style.replace(
+                    " ", ""
+                )
+                self._cur_table = {"layout": is_layout, "rows": []}
             return
 
         if self._in_table == 1 and self._cur_table is not None:
@@ -729,9 +986,14 @@ class _DocxHtmlParser(HTMLParser):
                     rs = max(1, int(ad.get("rowspan") or 1))
                 except ValueError:
                     rs = 1
+                width_pct = None
+                m_w = re.search(r"width\s*:\s*([0-9.]+)\s*%", ad.get("style", ""))
+                if m_w:
+                    width_pct = float(m_w.group(1))
                 self._cur_cell = {
                     "colspan": cs,
                     "rowspan": rs,
+                    "width_pct": width_pct,
                     "is_header": (t == "th"),
                     "runs": [],
                 }
@@ -760,7 +1022,7 @@ class _DocxHtmlParser(HTMLParser):
 
         if t == "table":
             if self._in_table == 1 and self._cur_table is not None:
-                if self._cur_table:
+                if self._cur_table["rows"]:
                     self.blocks.append(("table", self._cur_table))
                 self._cur_table = None
             self._in_table = max(0, self._in_table - 1)
@@ -770,7 +1032,7 @@ class _DocxHtmlParser(HTMLParser):
             self._cur_cell = None
         elif t == "tr" and self._in_table == 1 and self._cur_row is not None:
             if self._cur_table is not None and self._cur_row:
-                self._cur_table.append(self._cur_row)
+                self._cur_table["rows"].append(self._cur_row)
             self._cur_row = None
         elif t in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "div") and self._in_table == 0:
             self._flush_para()
@@ -807,9 +1069,80 @@ def _set_run_font(run: Any, name: str = "Calibri") -> None:
         pass
 
 
-def html_to_docx(html_text: str, dst_docx: Path) -> None:
-    """Создаёт ``.docx`` из отсортированного HTML Indra через ``python-docx``."""
+def _strip_docx_table_borders(table: Any) -> None:
+    """Убирает видимые рамки у макетной таблицы (шапки слева/справа, логотип + текст)."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tbl_pr = table._tbl.tblPr
+    existing = tbl_pr.find(qn("w:tblBorders"))
+    if existing is not None:
+        tbl_pr.remove(existing)
+    borders = OxmlElement("w:tblBorders")
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{side}")
+        el.set(qn("w:val"), "none")
+        borders.append(el)
+    tbl_pr.append(borders)
+
+
+def _append_runs_with_images(
+    para: Any,
+    runs: list[tuple[str, bool, bool, bool]],
+    images_map: ImageMap | None,
+    *,
+    max_width_in: float = 6.2,
+) -> None:
+    from docx.shared import Inches
+
+    for text, bold, italic, underline in runs:
+        if not text:
+            continue
+        if images_map and IMG_TOKEN_PREFIX in text:
+            pos = 0
+            for match in IMG_TOKEN_RE.finditer(text):
+                before = text[pos : match.start()]
+                if before:
+                    r = para.add_run(before)
+                    r.bold, r.italic, r.underline = bold, italic, underline
+                    _set_run_font(r, "Calibri")
+                token = match.group(0)
+                img_entry = images_map.get(token)
+                if img_entry is not None:
+                    img_bytes, w_px, h_px = img_entry
+                    # Переводим пропорции картинки в дюймы с безопасным ограничением ширины
+                    target_w = min(max_width_in, max(0.6, w_px / 150.0))
+                    if h_px > 0 and w_px > 0:
+                        target_h = target_w * (h_px / w_px)
+                        if target_h > 4.5:
+                            target_w = target_w * (4.5 / target_h)
+                    para.add_run().add_picture(io.BytesIO(img_bytes), width=Inches(target_w))
+                pos = match.end()
+            after = text[pos:]
+            if after:
+                r = para.add_run(after)
+                r.bold, r.italic, r.underline = bold, italic, underline
+                _set_run_font(r, "Calibri")
+        else:
+            r = para.add_run(text)
+            if bold:
+                r.bold = True
+            if italic:
+                r.italic = True
+            if underline:
+                r.underline = True
+            _set_run_font(r, "Calibri")
+
+
+def html_to_docx(
+    html_text: str,
+    dst_docx: Path,
+    *,
+    images_map: ImageMap | None = None,
+) -> None:
+    """Создаёт ``.docx`` с сохранением таблиц, макетных колонок и вырезанных картинок."""
     from docx import Document
+    from docx.shared import Inches
 
     parser = _DocxHtmlParser()
     parser.feed(html_text)
@@ -818,6 +1151,7 @@ def html_to_docx(html_text: str, dst_docx: Path) -> None:
 
     doc = Document()
     doc.styles["Normal"].font.name = "Calibri"
+    content_width_in = 6.5
 
     for kind, payload in parser.blocks:
         if kind == "para":
@@ -825,19 +1159,15 @@ def html_to_docx(html_text: str, dst_docx: Path) -> None:
                 para = doc.add_heading("", level=payload["level"])
             else:
                 para = doc.add_paragraph()
-            for text, bold, italic, underline in payload["runs"]:
-                if not text:
-                    continue
-                run = para.add_run(text)
-                if bold:
-                    run.bold = True
-                if italic:
-                    run.italic = True
-                if underline:
-                    run.underline = True
-                _set_run_font(run, "Calibri")
+            _append_runs_with_images(
+                para,
+                payload["runs"],
+                images_map,
+                max_width_in=content_width_in,
+            )
         elif kind == "table":
-            rows_data: list[list[dict[str, Any]]] = payload
+            is_layout = bool(payload["layout"])
+            rows_data: list[list[dict[str, Any]]] = payload["rows"]
             n_rows = len(rows_data)
             if not n_rows:
                 continue
@@ -859,28 +1189,33 @@ def html_to_docx(html_text: str, dst_docx: Path) -> None:
                     c_idx += cs
 
             tbl = doc.add_table(rows=n_rows, cols=max_cols)
-            try:
-                tbl.style = "Table Grid"
-            except KeyError:
-                pass
+            if is_layout:
+                _strip_docx_table_borders(tbl)
+                tbl.autofit = False
+            else:
+                try:
+                    tbl.style = "Table Grid"
+                except KeyError:
+                    pass
+
             for r_idx, c_idx, rs, cs, cell_data in placements:
                 top_left = tbl.cell(r_idx, c_idx)
                 if rs > 1 or cs > 1:
                     cell = top_left.merge(tbl.cell(r_idx + rs - 1, c_idx + cs - 1))
                 else:
                     cell = top_left
+                cell_w_in = content_width_in / max_cols
+                if cell_data.get("width_pct"):
+                    cell_w_in = max(0.7, content_width_in * cell_data["width_pct"] / 100.0)
+                    if is_layout:
+                        cell.width = Inches(cell_w_in)
                 para = cell.paragraphs[0]
-                for text, bold, italic, underline in cell_data["runs"]:
-                    if not text:
-                        continue
-                    run = para.add_run(text)
-                    if bold:
-                        run.bold = True
-                    if italic:
-                        run.italic = True
-                    if underline:
-                        run.underline = True
-                    _set_run_font(run, "Calibri")
+                _append_runs_with_images(
+                    para,
+                    cell_data["runs"],
+                    images_map,
+                    max_width_in=max(0.6, cell_w_in - 0.15),
+                )
 
     dst_docx = Path(dst_docx)
     dst_docx.parent.mkdir(parents=True, exist_ok=True)
@@ -888,7 +1223,7 @@ def html_to_docx(html_text: str, dst_docx: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Загрузка результатов Indra (из Python API или экспортированного JSON)
+# Загрузка результатов Indra и ручная коррекция областей (полуавтомат)
 # ---------------------------------------------------------------------------
 
 
@@ -897,8 +1232,8 @@ def _page_from_dict(data: dict[str, Any], index: int) -> OcrPage:
     height = float(data.get("height") or 0.0)
     img_bbox = data.get("image_bbox")
     if (width <= 0 or height <= 0) and isinstance(img_bbox, list) and len(img_bbox) >= 4:
-        width = float(data["image_bbox"][2])
-        height = float(data["image_bbox"][3])
+        width = float(img_bbox[2])
+        height = float(img_bbox[3])
 
     blocks: list[OcrBlock] = []
     raw_blocks = data.get("blocks")
@@ -1005,8 +1340,134 @@ def _page_from_obj(page_obj: Any, index: int) -> OcrPage:
     )
 
 
+def _blocks_to_html_table(blocks: list[OcrBlock]) -> str:
+    """Если пользователь пометил область как Table, а Indra вернула строки без <table> —
+    собираем аккуратную HTML-таблицу по координатам строк/колонок."""
+    non_empty = [b for b in blocks if b.content.strip()]
+    if not non_empty:
+        return ""
+    for b in non_empty:
+        if "<table" in b.content.lower():
+            return b.content
+
+    bands = _group_into_row_bands(
+        [OcrBlock("Text", b.bbox, b.content) for b in non_empty]
+    )
+    rows_html: list[str] = []
+    for band in bands:
+        cells = [
+            f"<td>{html.escape(b.content.strip(), quote=False)}</td>"
+            for b in band
+        ]
+        rows_html.append(f"<tr>{''.join(cells)}</tr>")
+    return "<table>" + "".join(rows_html) + "</table>"
+
+
+def apply_manual_regions(
+    source: Path,
+    page: OcrPage,
+    regions: list[OcrBlock],
+    *,
+    threads: int | None = None,
+    model_dir: Path | str | None = None,
+    runner: Callable[..., list[OcrPage]] | None = None,
+    dpi: int = 200,
+) -> OcrPage:
+    """Применяет ручные правки рамок на странице: переснимает Picture и пере-распознаёт
+    только новые/изменённые области Text и Table."""
+    src = Path(source)
+    page_img = None
+    try:
+        need_img = any(
+            canonical_block_type(r.label) == "Picture" or r.modified
+            for r in regions
+        )
+        if need_img:
+            page_img = render_page_image(src, page.index, dpi=dpi)
+    except Exception as exc:
+        log.debug("Не удалось отрендерить страницу для ручной разметки: %s", exc)
+
+    ocr_fn = runner if runner is not None else _default_indra_runner
+    updated_blocks: list[OcrBlock] = []
+
+    with tempfile.TemporaryDirectory(prefix="colibri_crop_") as tmp:
+        tmp_dir = Path(tmp)
+        for pos, reg in enumerate(regions):
+            btype = canonical_block_type(reg.label)
+            if btype == "Picture":
+                img_bytes = reg.image_bytes
+                if reg.modified or img_bytes is None:
+                    img_bytes = crop_block_png(page_img, reg.bbox, page.width, page.height)
+                updated_blocks.append(
+                    OcrBlock(
+                        label="Picture",
+                        bbox=reg.bbox,
+                        content="",
+                        confidence=1.0,
+                        reading_order=pos,
+                        image_bytes=img_bytes,
+                        modified=False,
+                    )
+                )
+                continue
+
+            # Неизменённый блок: сохраняем уже распознанное содержимое мгновенно
+            if not reg.modified and reg.content.strip():
+                updated_blocks.append(
+                    OcrBlock(
+                        label=btype,
+                        bbox=reg.bbox,
+                        content=reg.content,
+                        confidence=reg.confidence,
+                        reading_order=pos,
+                        modified=False,
+                    )
+                )
+                continue
+
+            # Новый/изменённый Text или Table -> точечный OCR только по вырезанному фрагменту
+            crop_png = crop_block_png(page_img, reg.bbox, page.width, page.height)
+            if crop_png is None:
+                continue
+            crop_path = tmp_dir / f"crop_{pos}.png"
+            crop_path.write_bytes(crop_png)
+            crop_pages = ocr_fn(
+                crop_path,
+                threads=threads,
+                model_dir=model_dir,
+                pages=None,
+            )
+            crop_blocks = crop_pages[0].blocks if crop_pages else []
+            if btype == "Table":
+                content = _blocks_to_html_table(crop_blocks)
+                if not content and crop_pages and crop_pages[0].markdown.strip():
+                    content = crop_pages[0].markdown.strip()
+            else:
+                sorted_cb = sort_blocks_by_bbox(crop_blocks, mode="row")
+                content = "\n".join(b.content.strip() for b in sorted_cb if b.content.strip())
+                if not content and crop_pages and crop_pages[0].markdown.strip():
+                    content = crop_pages[0].markdown.strip()
+            updated_blocks.append(
+                OcrBlock(
+                    label=btype,
+                    bbox=reg.bbox,
+                    content=content,
+                    confidence=1.0,
+                    reading_order=pos,
+                    modified=False,
+                )
+            )
+
+    return OcrPage(
+        index=page.index,
+        width=page.width,
+        height=page.height,
+        blocks=updated_blocks,
+        markdown="",
+    )
+
+
 def load_indra_json(source: Path | str | dict[str, Any] | list[Any]) -> list[OcrPage]:
-    """Загружает страницы и блоки из JSON, сохранённого ``indra-ocr --format json``."""
     if isinstance(source, (str, Path)):
         raw = json.loads(Path(source).read_text(encoding="utf-8"))
     else:
@@ -1034,7 +1495,6 @@ def _default_indra_runner(
     model_dir: Path | str | None = None,
     pages: tuple[int, int] | None = None,
 ) -> list[OcrPage]:
-    """Запускает локальный ``indra-ocr`` (ONNX Runtime на CPU) с автоподхватом папки моделей."""
     try:
         import indra_ocr
     except ImportError as exc:
@@ -1054,11 +1514,14 @@ def _default_indra_runner(
     try:
         load_kwargs: dict[str, Any] = {}
         try:
-            sig = inspect.signature(indra_ocr.load)
-            params = sig.parameters
+            params = inspect.signature(indra_ocr.load).parameters
             if "threads" in params:
                 load_kwargs["threads"] = _effective_threads(threads)
-            if "model_dir" in params and portable_dir is not None:
+            if "furniture" in params:
+                load_kwargs["furniture"] = True
+            if "path" in params and portable_dir is not None:
+                load_kwargs["path"] = str(portable_dir)
+            elif "model_dir" in params and portable_dir is not None:
                 load_kwargs["model_dir"] = str(portable_dir)
         except (TypeError, ValueError):
             load_kwargs["threads"] = _effective_threads(threads)
@@ -1103,9 +1566,9 @@ def run_indra_ocr(
     threads: int | None = None,
     model_dir: Path | str | None = None,
     sort_mode: str = "auto",
+    include_pictures: bool = True,
     runner: Callable[..., list[OcrPage]] | None = None,
 ) -> list[OcrPage]:
-    """Запускает Indra OCR на PDF или изображении и сортирует блоки по ``bbox``."""
     src = Path(source)
     ext = src.suffix.lower()
     if ext != ".pdf" and ext not in IMAGE_EXTENSIONS:
@@ -1113,6 +1576,9 @@ def run_indra_ocr(
 
     ocr_fn = runner if runner is not None else _default_indra_runner
     raw_pages = ocr_fn(src, threads=threads, model_dir=model_dir, pages=pages)
+    if include_pictures:
+        populate_picture_crops(src, raw_pages)
+
     chosen_sort = (sort_mode or "auto").strip().lower()
     if chosen_sort == "indra":
         return raw_pages
@@ -1129,6 +1595,43 @@ def run_indra_ocr(
     ]
 
 
+def ocr_to_export(
+    source: Path,
+    *,
+    title: str | None = None,
+    pages: tuple[int, int] | None = None,
+    threads: int | None = None,
+    model_dir: Path | str | None = None,
+    sort_mode: str = "auto",
+    runner: Callable[..., list[OcrPage]] | None = None,
+) -> tuple[str, ImageMap, int, list[str]]:
+    """Возвращает ``(html_text, images_map, num_pages, warnings)`` для экспорта."""
+    src = Path(source)
+    ocr_pages = run_indra_ocr(
+        src,
+        pages=pages,
+        threads=threads,
+        model_dir=model_dir,
+        sort_mode=sort_mode,
+        include_pictures=True,
+        runner=runner,
+    )
+    html_text, images_map = build_export_bundle(
+        ocr_pages,
+        title=title or src.stem,
+        sort_mode=sort_mode,
+        layout_rows=True,
+    )
+    portable_dir = find_portable_model_dir(model_dir)
+    src_note = f"локальные модели: {portable_dir.name}" if portable_dir else "ONNX CPU"
+    pic_note = f", картинок: {len(images_map)}" if images_map else ""
+    warnings = [
+        f"Выполнен локальный OCR Indra ({src_note}, порядок блоков: {sort_mode}{pic_note}). "
+        "Проверьте критичные цифры и даты вручную."
+    ]
+    return html_text, images_map, len(ocr_pages), warnings
+
+
 def ocr_to_html(
     source: Path,
     *,
@@ -1139,53 +1642,16 @@ def ocr_to_html(
     sort_mode: str = "auto",
     runner: Callable[..., list[OcrPage]] | None = None,
 ) -> tuple[str, int, list[str]]:
-    """Возвращает ``(html_text, num_pages, warnings)`` для документа через Indra OCR (CPU)."""
-    src = Path(source)
-    ocr_pages = run_indra_ocr(
-        src,
+    html_text, _images, num_pages, warnings = ocr_to_export(
+        source,
+        title=title,
         pages=pages,
         threads=threads,
         model_dir=model_dir,
         sort_mode=sort_mode,
         runner=runner,
     )
-    # Если уже отсортировано по bbox, не пересортировываем повторно
-    html_mode = "indra" if (sort_mode or "auto").strip().lower() == "indra" else "row"
-    if any(p.blocks for p in ocr_pages) and (sort_mode or "auto").strip().lower() != "indra":
-        # Собираем строго в порядке уже отсортированных блоков
-        body_parts: list[str] = []
-        for p_idx, page in enumerate(ocr_pages):
-            if p_idx > 0:
-                body_parts.append('<p style="color:#7C919E"> </p>')
-            for blk in page.blocks:
-                if blk.label.lower() in ("picture", "figure", "image") and not blk.content.strip():
-                    continue
-                converted = block_content_to_html(blk.content, label=blk.label)
-                if converted:
-                    body_parts.append(converted)
-            if not page.blocks and page.markdown.strip():
-                converted = block_content_to_html(page.markdown)
-                if converted:
-                    body_parts.append(converted)
-        safe_title = html.escape(title or src.stem or "Документ", quote=False)
-        html_text = (
-            "<!DOCTYPE html>\n"
-            '<html lang="ru">\n<head>\n<meta charset="utf-8">\n'
-            f"<title>{safe_title}</title>\n<style>{_DEFAULT_HTML_STYLE}</style>\n"
-            "</head>\n<body>\n"
-            + "\n".join(body_parts)
-            + "\n</body>\n</html>\n"
-        )
-    else:
-        html_text = pages_to_html(ocr_pages, title=title or src.stem, sort_mode=html_mode)
-
-    portable_dir = find_portable_model_dir(model_dir)
-    src_note = f"локальные модели: {portable_dir.name}" if portable_dir else "ONNX CPU"
-    warnings = [
-        f"Выполнен локальный OCR Indra ({src_note}, порядок блоков: {sort_mode}). "
-        "Проверьте критичные цифры и даты вручную."
-    ]
-    return html_text, len(ocr_pages), warnings
+    return html_text, num_pages, warnings
 
 
 def indra_json_to_docx(
@@ -1194,12 +1660,11 @@ def indra_json_to_docx(
     *,
     sort_mode: str = "auto",
 ) -> Path:
-    """Пересортировывает блоки из JSON Indra и сохраняет результат в ``.docx``."""
     src = Path(json_path)
     pages = load_indra_json(src)
-    html_text = pages_to_html(pages, title=src.stem, sort_mode=sort_mode)
+    html_text, images_map = build_export_bundle(pages, title=src.stem, sort_mode=sort_mode)
     dst = Path(dst_docx)
-    html_to_docx(html_text, dst)
+    html_to_docx(html_text, dst, images_map=images_map)
     return dst
 
 
@@ -1210,14 +1675,11 @@ def indra_json_to_xlsx(
     sort_mode: str = "auto",
     sheet_title: str | None = None,
 ) -> Path:
-    """Пересортировывает блоки из JSON Indra и сохраняет таблицы/текст в ``.xlsx``."""
-    import tempfile
-
     from . import html_writer
 
     src = Path(json_path)
     pages = load_indra_json(src)
-    html_text = pages_to_html(pages, title=src.stem, sort_mode=sort_mode)
+    html_text, images_map = build_export_bundle(pages, title=src.stem, sort_mode=sort_mode)
     dst = Path(dst_xlsx)
     with tempfile.TemporaryDirectory(prefix="colibri_indra_") as tmp:
         tmp_html = Path(tmp) / "indra.html"
@@ -1226,5 +1688,6 @@ def indra_json_to_xlsx(
             tmp_html,
             dst,
             sheet_title=sheet_title or src.stem or "Документ",
+            images_map=images_map,
         )
     return dst

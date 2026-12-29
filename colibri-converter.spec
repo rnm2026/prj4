@@ -98,6 +98,7 @@ a = Analysis(
     # binaries : extensions C de numpy/pdf2docx, indispensables au runtime figé
     hiddenimports=[
         "colibri_converter.engine", "colibri_converter.gui",
+        "colibri_converter.ocr_editor",
         "colibri_converter.validate", "colibri_converter.cli",
         "colibri_converter.branding", "colibri_converter.paths",
         "colibri_converter.render", "colibri_converter.render.ooxml_parser",
