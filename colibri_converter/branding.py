@@ -44,7 +44,7 @@ OK_INK = "#3E8F7C"
 ERR_INK = "#C87A8E"
 
 APP_NAME = "Colibri Converter"
-TAGLINE = "Word ↔ PDF, sans quitter votre ordinateur"
+TAGLINE = "Word ↔ PDF и Excel (.xlsx) — полностью локально"
 
 
 # --------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Interface graphique : glisser-déposer, conversion, résultat."""
+"""Графический интерфейс: перетаскивание файлов, выбор формата (PDF/Word/Excel), результат."""
 
 from __future__ import annotations
 
@@ -10,27 +10,41 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QByteArray, QObject, QSize, QThread, QTimer, Qt, Signal,
+    QByteArray,
+    QObject,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
 )
 from PySide6.QtGui import QFont, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
-    QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
-from . import __version__, branding as B
+from . import __version__
+from . import branding as B
 from .engine import SUPPORTED_INPUT, ConversionError, convert
 
 log = logging.getLogger("colibri_converter.gui")
 
 
 def svg_pixmap(svg: str, size: int, ratio: float = 1.0) -> QPixmap:
-    """
-    Rastérise un SVG à la densité réelle de l'écran.
-    Rendre à `size` puis laisser Qt agrandir donnerait un logo flou sur un
-    écran HiDPI : on rend directement à la taille physique.
-    """
+    """Рендерит SVG с учётом плотности пикселей экрана (HiDPI)."""
     physical = max(1, int(size * ratio))
     pixmap = QPixmap(physical, physical)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -39,7 +53,7 @@ def svg_pixmap(svg: str, size: int, ratio: float = 1.0) -> QPixmap:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         QSvgRenderer(QByteArray(svg.encode())).render(painter)
     finally:
-        painter.end()  # sans ça le QPixmap reste verrouillé et Qt avertit
+        painter.end()
     pixmap.setDevicePixelRatio(ratio)
     return pixmap
 
@@ -48,7 +62,7 @@ _ICON_CACHE: QIcon | None = None
 
 
 def app_icon() -> QIcon:
-    """Icône multi-tailles, construite une seule fois par session."""
+    """Мультиразмерная иконка приложения (кэшируется на сессию)."""
     global _ICON_CACHE
     if _ICON_CACHE is None:
         icon = QIcon()
@@ -65,7 +79,20 @@ QLabel#title {{ color: {B.INK}; font-size: 21px; font-weight: 600; }}
 QLabel#tagline {{ color: {B.INK_SOFT}; font-size: 12px; }}
 QLabel#status {{ color: {B.INK_SOFT}; font-size: 12px; }}
 QLabel#footer {{ color: {B.MUTED}; font-size: 11px; }}
-
+QLabel#modeLabel {{ color: {B.INK_SOFT}; font-size: 12px; }}
+QCheckBox {{ color: {B.INK}; font-size: 12px; spacing: 6px; }}
+QComboBox {{
+    background: {B.SURFACE}; color: {B.INK};
+    border: 1px solid {B.LINE}; border-radius: 9px;
+    padding: 7px 12px; font-size: 12px; min-width: 195px;
+}}
+QComboBox:hover {{ border-color: {B.MINT}; }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox QAbstractItemView {{
+    background: {B.SURFACE}; color: {B.INK};
+    border: 1px solid {B.LINE}; selection-background-color: {B.ACCENT_BG};
+    selection-color: {B.INK};
+}}
 QPushButton {{
     background: {B.SURFACE}; color: {B.INK};
     border: 1px solid {B.LINE}; border-radius: 9px;
@@ -79,13 +106,11 @@ QPushButton#primary {{
     font-weight: 600;
 }}
 QPushButton#primary:hover {{ background: {B.MINT_LIGHT}; }}
-
 QProgressBar {{
     background: {B.LINE}; border: none; border-radius: 5px;
     height: 8px; text-align: center; color: transparent;
 }}
 QProgressBar::chunk {{ background: {B.MINT}; border-radius: 5px; }}
-
 QTextEdit {{
     background: {B.SURFACE}; border: 1px solid {B.LINE};
     border-radius: 12px; padding: 10px; color: {B.INK};
@@ -95,16 +120,26 @@ QTextEdit {{
 
 
 class Worker(QObject):
-    """Exécute les conversions hors du thread graphique."""
+    """Выполняет конвертацию в отдельном потоке, не блокируя интерфейс."""
 
     progress = Signal(int, int, str)
     file_done = Signal(str)
     file_failed = Signal(str)
     finished = Signal(int, int)
 
-    def __init__(self, files: list[Path]) -> None:
+    def __init__(
+        self,
+        files: list[Path],
+        *,
+        output_format: str = "auto",
+        sheet_per_table: bool = False,
+        xlsx_engine: str = "builtin",
+    ) -> None:
         super().__init__()
         self._files = files
+        self._output_format = output_format
+        self._sheet_per_table = sheet_per_table
+        self._xlsx_engine = xlsx_engine
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -119,38 +154,42 @@ class Worker(QObject):
                     break
                 self.progress.emit(index, total, src.name)
                 try:
-                    result = convert(src)
-                    # Tout ce qui vient du système de fichiers ou du document
-                    # est échappé : QTextEdit interprète le HTML, et les
-                    # avertissements contiennent des URL issues du document.
+                    kwargs: dict = {}
+                    if self._output_format == "xlsx":
+                        kwargs["output_format"] = "xlsx"
+                        kwargs["sheet_per_table"] = self._sheet_per_table
+                        kwargs["xlsx_engine"] = self._xlsx_engine
+                    result = convert(src, **kwargs)
                     body = (
                         f'<div style="margin-bottom:6px">'
                         f'<span style="color:{B.OK_INK}">&#10003;</span> '
-                        f'<b>{html.escape(src.name)}</b> &rarr; '
-                        f'{html.escape(result.output.name)} '
+                        f"<b>{html.escape(src.name)}</b> &rarr; "
+                        f"{html.escape(result.output.name)} "
                         f'<span style="color:{B.MUTED}">'
-                        f'({result.duration_s:.1f}&nbsp;s)</span>'
+                        f"({result.duration_s:.1f}&nbsp;с)</span>"
                     )
                     for warning in result.warnings:
-                        body += (f'<br><span style="color:{B.WARN_INK}">'
-                                 f'&#9888; {html.escape(warning)}</span>')
+                        body += (
+                            f'<br><span style="color:{B.WARN_INK}">'
+                            f"&#9888; {html.escape(warning)}</span>"
+                        )
                     self.file_done.emit(body + "</div>")
                     ok += 1
                 except ConversionError as exc:
                     self.file_failed.emit(
                         f'<div style="margin-bottom:6px">'
                         f'<span style="color:{B.ERR_INK}">&#10007;</span> '
-                        f'<b>{html.escape(src.name)}</b><br>'
+                        f"<b>{html.escape(src.name)}</b><br>"
                         f'<span style="color:{B.MUTED}">'
-                        f'{html.escape(str(exc))}</span></div>'
+                        f"{html.escape(str(exc))}</span></div>"
                     )
                     failed += 1
                 except Exception as exc:
-                    log.exception("Erreur inattendue sur %s", src)
+                    log.exception("Неожиданная ошибка при обработке %s", src)
                     self.file_failed.emit(
                         f'<div><span style="color:{B.ERR_INK}">&#10007;</span> '
-                        f'<b>{html.escape(src.name)}</b> — '
-                        f'erreur interne : {html.escape(str(exc))}</div>'
+                        f"<b>{html.escape(src.name)}</b> — "
+                        f"внутренняя ошибка: {html.escape(str(exc))}</div>"
                     )
                     failed += 1
         finally:
@@ -158,14 +197,14 @@ class Worker(QObject):
 
 
 class DropZone(QFrame):
-    """Zone de dépôt, avec le colibri en filigrane."""
+    """Зона перетаскивания файлов с водяным знаком колибри."""
 
     dropped = Signal(list)
 
     def __init__(self, ratio: float) -> None:
         super().__init__()
         self.setAcceptDrops(True)
-        self.setMinimumHeight(190)
+        self.setMinimumHeight(185)
         self.setObjectName("dropzone")
 
         layout = QVBoxLayout(self)
@@ -176,13 +215,13 @@ class DropZone(QFrame):
         self.mark.setPixmap(svg_pixmap(B.COLIBRI_WATERMARK, 88, ratio))
         self.mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.title = QLabel("Déposez vos fichiers ici")
+        self.title = QLabel("Перетащите файлы сюда")
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title.setStyleSheet(
             f"color:{B.INK}; font-size:15px; font-weight:600; background:transparent;"
         )
 
-        subtitle = QLabel("Word → PDF   ·   PDF → Word")
+        subtitle = QLabel("Word → PDF   ·   PDF → Word   ·   Word / PDF → Excel (.xlsx)")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         subtitle.setStyleSheet(
             f"color:{B.INK_SOFT}; font-size:12px; background:transparent;"
@@ -201,7 +240,7 @@ class DropZone(QFrame):
             f"background: {fill}; }}"
         )
         self.title.setText(
-            "Relâchez pour convertir" if active else "Déposez vos fichiers ici"
+            "Отпустите для конвертации" if active else "Перетащите файлы сюда"
         )
 
     @staticmethod
@@ -209,7 +248,7 @@ class DropZone(QFrame):
         files = []
         for url in event.mimeData().urls():
             if not url.isLocalFile():
-                continue  # application hors-ligne : on ignore les URL distantes
+                continue
             path = Path(url.toLocalFile())
             if path.is_file() and path.suffix.lower() in SUPPORTED_INPUT:
                 files.append(path)
@@ -225,7 +264,7 @@ class DropZone(QFrame):
 
     def dropEvent(self, event) -> None:
         self._set_active(False)
-        files = list(dict.fromkeys(self._extract(event)))  # dédoublonne
+        files = list(dict.fromkeys(self._extract(event)))
         if files:
             event.acceptProposedAction()
             self.dropped.emit(files)
@@ -237,7 +276,7 @@ class MainWindow(QWidget):
         self.setObjectName("root")
         self.setWindowTitle(B.APP_NAME)
         self.setWindowIcon(app_icon())
-        self.setMinimumSize(660, 620)
+        self.setMinimumSize(680, 640)
         self.setStyleSheet(STYLESHEET)
 
         ratio = self.devicePixelRatioF() or 1.0
@@ -256,29 +295,80 @@ class MainWindow(QWidget):
         root.addWidget(self.dropzone)
 
         actions = QHBoxLayout()
-        browse = QPushButton("Choisir des fichiers…")
+        actions.setSpacing(12)
+
+        browse = QPushButton("Выбрать файлы…")
         browse.setObjectName("primary")
         browse.clicked.connect(self.browse)
         actions.addWidget(browse)
+
+        mode_label = QLabel("Режим:")
+        mode_label.setObjectName("modeLabel")
+        actions.addWidget(mode_label)
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Авто (Word ↔ PDF)", "auto")
+        self.mode_combo.addItem("В Excel (.xlsx)", "xlsx")
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        actions.addWidget(self.mode_combo)
+
         actions.addStretch()
         root.addLayout(actions)
+
+        self.sheet_per_table_cb = QCheckBox(
+            "Разделять таблицы по отдельным листам Excel"
+        )
+        self.sheet_per_table_cb.setVisible(False)
+        root.addWidget(self.sheet_per_table_cb)
+
+        self.xlsx_engine_row = QWidget()
+        engine_layout = QHBoxLayout(self.xlsx_engine_row)
+        engine_layout.setContentsMargins(0, 0, 0, 0)
+        engine_layout.setSpacing(10)
+
+        engine_label = QLabel("Движок Excel:")
+        engine_label.setObjectName("modeLabel")
+        engine_layout.addWidget(engine_label)
+
+        self.xlsx_engine_combo = QComboBox()
+        self.xlsx_engine_combo.addItem(
+            "Встроенный (DOCX → XLSX, openpyxl)", "builtin"
+        )
+        self.xlsx_engine_combo.addItem(
+            "Встроенный через HTML (DOCX → HTML → openpyxl)", "builtin_html"
+        )
+        self.xlsx_engine_combo.addItem(
+            "Microsoft Office (Word → HTML → Excel)", "office_html"
+        )
+        self.xlsx_engine_combo.addItem(
+            "Авто (Office если есть, иначе встроенный)", "auto"
+        )
+        self.xlsx_engine_combo.setMinimumWidth(340)
+        self.xlsx_engine_combo.currentIndexChanged.connect(
+            self._on_xlsx_engine_changed
+        )
+        engine_layout.addWidget(self.xlsx_engine_combo)
+        engine_layout.addStretch()
+
+        self.xlsx_engine_row.setVisible(False)
+        root.addWidget(self.xlsx_engine_row)
 
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         root.addWidget(self.progress)
 
-        self.status = QLabel("Prêt.")
+        self.status = QLabel("Готово.")
         self.status.setObjectName("status")
         root.addWidget(self.status)
 
         self.output = QTextEdit()
         self.output.setReadOnly(True)
-        self.output.document().setMaximumBlockCount(5000)  # borne la mémoire
+        self.output.document().setMaximumBlockCount(5000)
         root.addWidget(self.output, stretch=1)
 
         footer = QLabel(
-            "Le fichier converti est enregistré à côté de l'original. "
-            "Aucune donnée ne quitte votre ordinateur."
+            "Готовый файл сохраняется рядом с исходным. "
+            "Все операции выполняются локально — данные не покидают ваш компьютер."
         )
         footer.setObjectName("footer")
         footer.setWordWrap(True)
@@ -287,7 +377,7 @@ class MainWindow(QWidget):
         if initial:
             self.start(initial)
 
-    # -- Construction --------------------------------------------------------
+    # -- Построение интерфейса -----------------------------------------------
 
     def _build_header(self, ratio: float) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -307,19 +397,29 @@ class MainWindow(QWidget):
         text.addWidget(title)
         text.addWidget(tagline)
         header.addLayout(text)
-        header.addStretch()
 
+        header.addStretch()
         version = QLabel(f"v{__version__}")
         version.setObjectName("footer")
         header.addWidget(version, alignment=Qt.AlignmentFlag.AlignBottom)
         return header
 
-    # -- Conversion ----------------------------------------------------------
+    def _on_mode_changed(self) -> None:
+        is_xlsx = self.mode_combo.currentData() == "xlsx"
+        self.xlsx_engine_row.setVisible(is_xlsx)
+        self._on_xlsx_engine_changed()
+
+    def _on_xlsx_engine_changed(self) -> None:
+        is_xlsx = self.mode_combo.currentData() == "xlsx"
+        is_direct_builtin = self.xlsx_engine_combo.currentData() == "builtin"
+        self.sheet_per_table_cb.setVisible(is_xlsx and is_direct_builtin)
+
+    # -- Конвертация ---------------------------------------------------------
 
     def browse(self) -> None:
         patterns = " ".join(f"*{e}" for e in sorted(SUPPORTED_INPUT))
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Fichiers à convertir", "", f"Documents ({patterns})"
+            self, "Выберите файлы для конвертации", "", f"Документы ({patterns})"
         )
         if paths:
             self.start([Path(p) for p in paths])
@@ -329,10 +429,15 @@ class MainWindow(QWidget):
             return
         if self._thread is not None:
             QMessageBox.information(
-                self, "Conversion en cours",
-                "Attendez la fin de la conversion en cours."
+                self,
+                "Идёт конвертация",
+                "Дождитесь завершения текущей конвертации.",
             )
             return
+
+        output_format = self.mode_combo.currentData() or "auto"
+        sheet_per_table = self.sheet_per_table_cb.isChecked()
+        xlsx_engine = self.xlsx_engine_combo.currentData() or "builtin"
 
         self.output.clear()
         self.progress.setVisible(True)
@@ -340,12 +445,14 @@ class MainWindow(QWidget):
         self.progress.setValue(0)
 
         self._thread = QThread(self)
-        self._worker = Worker(files)
+        self._worker = Worker(
+            files,
+            output_format=output_format,
+            sheet_per_table=sheet_per_table,
+            xlsx_engine=xlsx_engine,
+        )
         self._worker.moveToThread(self._thread)
-
         self._thread.started.connect(self._worker.run)
-        # Destruction pilotée par la fin du THREAD : un deleteLater mis en file
-        # dans une boucle qu'on va fermer ne serait jamais traité.
         self._thread.finished.connect(self._worker.deleteLater)
         self._worker.progress.connect(self._on_progress)
         self._worker.file_done.connect(self.output.append)
@@ -355,13 +462,12 @@ class MainWindow(QWidget):
 
     def _on_progress(self, index: int, total: int, name: str) -> None:
         self.progress.setValue(index - 1)
-        self.status.setText(f"Conversion {index}/{total} — {name}")
+        self.status.setText(f"Конвертация {index}/{total} — {name}")
 
     def _on_finished(self, ok: int, failed: int) -> None:
         self.progress.setValue(self.progress.maximum())
-        self.status.setText(
-            f"Terminé — {ok} réussie(s)" + (f", {failed} en échec" if failed else "")
-        )
+        err_part = f", ошибок: {failed}" if failed else ""
+        self.status.setText(f"Готово — успешно: {ok}{err_part}")
         self._teardown()
         if self._closing:
             self.close()
@@ -370,7 +476,7 @@ class MainWindow(QWidget):
         if self._thread is not None:
             self._thread.quit()
             if not self._thread.wait(10_000):
-                log.error("Thread de conversion non terminé dans les délais.")
+                log.error("Поток конвертации не завершился в срок.")
             self._thread.deleteLater()
         self._thread = None
         self._worker = None
@@ -379,19 +485,19 @@ class MainWindow(QWidget):
         if self._worker is None:
             event.accept()
             return
-        # Un backend natif ne s'interrompt pas. Détruire le QThread ici
-        # provoquerait un abandon du processus : on diffère la fermeture.
         self._closing = True
         self._worker.cancel()
-        self.status.setText("Fermeture après le fichier en cours…")
+        self.status.setText("Закрытие после завершения текущего файла…")
         event.ignore()
 
 
 def run(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     initial = [
-        Path(a) for a in argv[1:]
-        if not a.startswith("-") and Path(a).is_file()
+        Path(a)
+        for a in argv[1:]
+        if not a.startswith("-")
+        and Path(a).is_file()
         and Path(a).suffix.lower() in SUPPORTED_INPUT
     ]
     app = QApplication.instance() or QApplication(argv)
@@ -400,7 +506,6 @@ def run(argv: list[str] | None = None) -> int:
     font = QFont()
     font.setPointSize(10)
     app.setFont(font)
-
     window = MainWindow(initial)
     window.show()
     _install_sigint(app, window)
@@ -408,31 +513,18 @@ def run(argv: list[str] | None = None) -> int:
 
 
 def _install_sigint(app: QApplication, window: MainWindow) -> None:
-    """
-    Rend Ctrl+C utilisable depuis un terminal.
-
-    Sans ceci, `app.exec()` reste dans la boucle C++ de Qt : l'interpréteur
-    Python ne reprend jamais la main, le gestionnaire de signal n'est donc
-    jamais exécuté, et le processus est abattu au milieu de la destruction
-    des objets Qt — d'où le « segmentation fault ».
-
-    Deux pièces sont nécessaires :
-      - un QTimer inactif qui rend périodiquement la main à l'interpréteur,
-        seul moyen pour Python de traiter le signal reçu ;
-      - un gestionnaire qui demande une fermeture propre, puis force la
-        sortie si un second Ctrl+C arrive.
-    """
+    """Корректная обработка Ctrl+C из терминала."""
     state = {"asked": False}
 
     def handler(signum, frame):
         if state["asked"]:
-            # Deuxième Ctrl+C : l'utilisateur insiste, on sort sans passer
-            # par la destruction Qt (c'est elle qui plantait).
-            log.warning("Interruption forcée.")
+            log.warning("Принудительное завершение.")
             os._exit(130)
         state["asked"] = True
-        print("\nFermeture en cours… (Ctrl+C à nouveau pour forcer)",
-              file=sys.stderr)
+        print(
+            "\nЗавершение работы… (нажмите Ctrl+C ещё раз для принудительного выхода)",
+            file=sys.stderr,
+        )
         window.close()
         if window.isHidden() or not window.isVisible():
             app.quit()
@@ -441,13 +533,9 @@ def _install_sigint(app: QApplication, window: MainWindow) -> None:
         try:
             signal.signal(sig, handler)
         except (ValueError, OSError, AttributeError) as exc:
-            # Pas de gestionnaire possible hors du thread principal (ValueError)
-            # ou sur certaines plateformes : Ctrl+C restera alors moins
-            # gracieux, mais l'application continue de fonctionner.
-            log.debug("Gestionnaire pour %s non installé : %s", sig, exc)
+            log.debug("Обработчик для %s не установлен: %s", sig, exc)
 
-    # 200 ms : imperceptible en charge CPU, largement assez réactif.
     heartbeat = QTimer(app)
     heartbeat.start(200)
     heartbeat.timeout.connect(lambda: None)
-    app._sigint_timer = heartbeat  # empêche la collecte du timer
+    app._sigint_timer = heartbeat  # сохраняем ссылку от сборки мусора

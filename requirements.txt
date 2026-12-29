@@ -8,6 +8,7 @@ defusedxml==0.7.1  # parsing XML durci (anti-billion-laughs)
 PySide6==6.8.1
 reportlab==5.0.1   # moteur de rendu DOCX -> PDF, 100% Python (BSD)
 pillow>=10         # décodage des images du DOCX + rendu dans le PDF
+openpyxl==3.1.5    # экспорт таблиц из DocModel в Excel (.xlsx), чистый Python (MIT)
 
 # numpy est REQUIS : dépendance transitive de pdf2docx (PDF -> DOCX). Épinglé
 # à la dernière 1.26.x, la série la mieux éprouvée avec PyInstaller ; numpy 2.x

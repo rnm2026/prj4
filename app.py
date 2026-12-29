@@ -69,8 +69,8 @@ def _install_excepthook(log_path: Path) -> None:
             from PySide6.QtWidgets import QApplication, QMessageBox
             if QApplication.instance() is not None:
                 QMessageBox.critical(
-                    None, "colibri-converter — erreur inattendue",
-                    f"{exc_type.__name__} : {exc_value}\n\nDétails : {log_path}",
+                    None, "Colibri Converter — непредвиденная ошибка",
+                    f"{exc_type.__name__}: {exc_value}\n\nПодробности: {log_path}",
                 )
         except Exception as gui_exc:
             # Dernier recours : si meme l'affichage de l'erreur echoue (ex.
@@ -95,8 +95,8 @@ def main() -> int:
         # print() y lèverait AttributeError et masquerait la cause réelle.
         if sys.stderr is not None:
             print(
-                "Interface graphique indisponible (PySide6 absent).\n"
-                "Utilisez la ligne de commande : python -m colibri_converter.cli <fichier>",
+                "Графический интерфейс недоступен (не найден PySide6).\n"
+                "Используйте командную строку: python -m colibri_converter.cli <файл>",
                 file=sys.stderr,
             )
         return 3

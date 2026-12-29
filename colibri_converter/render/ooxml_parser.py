@@ -41,6 +41,8 @@ from .model import (
     Run,
     Section,
     Table,
+    BorderSide,
+    CellBorders,
     TableCell,
     TableRow,
 )
@@ -155,28 +157,49 @@ def _section_column_count(sec) -> int:
         return 1
 
 
+def _rfonts_name(rpr) -> str | None:
+    if rpr is None:
+        return None
+    fonts = rpr.find(qn("w:rFonts"))
+    if fonts is None:
+        return None
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        val = fonts.get(qn(attr))
+        if val and val.strip():
+            return val.strip()
+    return None
+
+
+def _rpr_size_pt(rpr) -> float | None:
+    if rpr is None:
+        return None
+    for tag in ("w:sz", "w:szCs"):
+        el = rpr.find(qn(tag))
+        if el is not None:
+            val = el.get(qn("w:val"))
+            if val:
+                try:
+                    return int(val) / 2.0  # demi-points -> pt
+                except ValueError:
+                    continue
+    return None
+
+
 def _doc_defaults(document) -> tuple[str, float]:
     try:
         el = document.styles.element.find(qn("w:docDefaults"))
         if el is None:
-            return "Liberation Sans", 11.0
+            return "Calibri", 11.0
         rpr_default = el.find(qn("w:rPrDefault"))
         name, size = None, None
         if rpr_default is not None:
             rpr = rpr_default.find(qn("w:rPr"))
-            if rpr is not None:
-                fonts = rpr.find(qn("w:rFonts"))
-                if fonts is not None:
-                    name = fonts.get(qn("w:ascii")) or fonts.get(qn("w:hAnsi"))
-                sz = rpr.find(qn("w:sz"))
-                if sz is not None:
-                    val = sz.get(qn("w:val"))
-                    if val:
-                        size = int(val) / 2.0  # w:sz est en demi-points
-        return name or "Liberation Sans", size or 11.0
+            name = _rfonts_name(rpr)
+            size = _rpr_size_pt(rpr)
+        return name or "Calibri", size or 11.0
     except Exception as exc:
         log.debug("docDefaults illisible : %s", exc)
-        return "Liberation Sans", 11.0
+        return "Calibri", 11.0
 
 
 def _parse_header_footer(hf, ctx: _Ctx) -> HeaderFooter | None:
@@ -257,6 +280,24 @@ def _heading_level(style) -> int | None:
     return None
 
 
+def _parse_tab_stops_pt(para: DocxParagraph) -> list[float]:
+    stops: list[float] = []
+    ppr = para._p.find(qn("w:pPr"))
+    if ppr is None:
+        return stops
+    tabs = ppr.find(qn("w:tabs"))
+    if tabs is None:
+        return stops
+    for tab in tabs.findall(qn("w:tab")):
+        tval = (tab.get(qn("w:val")) or "").lower()
+        if tval == "clear":
+            continue
+        pos = _twips_to_pt(tab.get(qn("w:pos")))
+        if pos is not None and pos > 0:
+            stops.append(pos)
+    return sorted(set(stops))
+
+
 def _parse_paragraph(para: DocxParagraph, ctx: _Ctx) -> Paragraph:
     items = _parse_inline(para, ctx)
     pf = para.paragraph_format
@@ -274,6 +315,7 @@ def _parse_paragraph(para: DocxParagraph, ctx: _Ctx) -> Paragraph:
         outline_level=_heading_level(style),
         page_break_before=bool(pf.page_break_before),
         keep_with_next=bool(pf.keep_with_next),
+        tab_stops_pt=_parse_tab_stops_pt(para),
     )
 
 
@@ -319,29 +361,52 @@ def _font_underline(run: DocxRun, para_style) -> bool:
     return False
 
 
+def _style_rpr(style):
+    el = getattr(style, "element", None)
+    return el.find(qn("w:rPr")) if el is not None else None
+
+
 def _font_name(run: DocxRun, para_style, default: str) -> str:
     if run.font.name:
         return run.font.name
+    raw = _rfonts_name(run._r.find(qn("w:rPr")))
+    if raw:
+        return raw
     if run.style is not None:
         for s in _walk_style_chain(run.style):
             if s.font.name:
                 return s.font.name
+            raw = _rfonts_name(_style_rpr(s))
+            if raw:
+                return raw
     for s in _walk_style_chain(para_style):
         if s.font.name:
             return s.font.name
+        raw = _rfonts_name(_style_rpr(s))
+        if raw:
+            return raw
     return default
 
 
 def _font_size_pt(run: DocxRun, para_style, default: float) -> float:
     if run.font.size is not None:
         return run.font.size.pt
+    raw = _rpr_size_pt(run._r.find(qn("w:rPr")))
+    if raw is not None:
+        return raw
     if run.style is not None:
         for s in _walk_style_chain(run.style):
             if s.font.size is not None:
                 return s.font.size.pt
+            raw = _rpr_size_pt(_style_rpr(s))
+            if raw is not None:
+                return raw
     for s in _walk_style_chain(para_style):
         if s.font.size is not None:
             return s.font.size.pt
+        raw = _rpr_size_pt(_style_rpr(s))
+        if raw is not None:
+            return raw
     return default
 
 
@@ -392,8 +457,10 @@ def _run_template(run: DocxRun, para_style, ctx: _Ctx) -> Run:
         superscript=_font_bool(run, para_style, "superscript"),
         subscript=_font_bool(run, para_style, "subscript"),
         font_name=resolved_family,
+        original_font_name=raw_name,
         font_size_pt=_font_size_pt(run, para_style, ctx.doc_default_size),
         color_hex=_font_color(run, para_style),
+        highlight_hex=_run_highlight(run),
     )
 
 
@@ -470,8 +537,198 @@ def _parse_inline(para: DocxParagraph, ctx: _Ctx) -> list:
 
 
 # --------------------------------------------------------------------------
-# Tableaux
+# Tableaux & surlignage
 # --------------------------------------------------------------------------
+
+_HIGHLIGHT_MAP = {
+    "yellow": "FFFF00",
+    "green": "00FF00",
+    "cyan": "00FFFF",
+    "magenta": "FF00FF",
+    "blue": "0000FF",
+    "red": "FF0000",
+    "darkblue": "000080",
+    "darkcyan": "008080",
+    "darkgreen": "008000",
+    "darkmagenta": "800080",
+    "darkred": "800000",
+    "darkyellow": "808000",
+    "darkgray": "A9A9A9",
+    "lightgray": "D3D3D3",
+    "black": "000000",
+    "white": "FFFFFF",
+}
+
+_HEX6_RE_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _clean_hex_color(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    val = raw.strip().lstrip("#")
+    if len(val) == 6 and all(ch in _HEX6_RE_CHARS for ch in val):
+        return val.upper()
+    return None
+
+
+def _run_highlight(run: DocxRun) -> str | None:
+    rpr = run._r.find(qn("w:rPr"))
+    if rpr is None:
+        return None
+    hl = rpr.find(qn("w:highlight"))
+    if hl is not None:
+        name = (hl.get(qn("w:val")) or "").lower()
+        if name in _HIGHLIGHT_MAP:
+            return _HIGHLIGHT_MAP[name]
+    shd = rpr.find(qn("w:shd"))
+    if shd is not None:
+        fill = shd.get(qn("w:fill"))
+        if fill and fill.lower() not in ("auto", ""):
+            return _clean_hex_color(fill)
+    return None
+
+
+def _parse_border_side(el) -> BorderSide | None:
+    if el is None:
+        return None
+    style = (el.get(qn("w:val")) or "").strip()
+    if not style:
+        return None
+    color = _clean_hex_color(el.get(qn("w:color")))
+    sz_raw = el.get(qn("w:sz"))
+    size_pt = 0.5
+    if sz_raw:
+        try:
+            # OOXML : 1/8 de point
+            size_pt = max(0.0, int(sz_raw) / 8.0)
+        except ValueError:
+            size_pt = 0.5
+    return BorderSide(style=style, color_hex=color, size_pt=size_pt)
+
+
+def _parse_borders_el(
+    borders_el,
+) -> tuple[CellBorders | None, BorderSide | None, BorderSide | None]:
+    if borders_el is None:
+        return None, None, None
+    top = _parse_border_side(borders_el.find(qn("w:top")))
+    bottom = _parse_border_side(borders_el.find(qn("w:bottom")))
+    left = _parse_border_side(borders_el.find(qn("w:left")))
+    if left is None:
+        left = _parse_border_side(borders_el.find(qn("w:start")))
+    right = _parse_border_side(borders_el.find(qn("w:right")))
+    if right is None:
+        right = _parse_border_side(borders_el.find(qn("w:end")))
+    inside_h = _parse_border_side(borders_el.find(qn("w:insideH")))
+    inside_v = _parse_border_side(borders_el.find(qn("w:insideV")))
+    outer = CellBorders(top=top, bottom=bottom, left=left, right=right)
+    if all(side is None for side in (top, bottom, left, right)):
+        outer = None
+    return outer, inside_h, inside_v
+
+
+def _merge_borders(base: CellBorders | None, override: CellBorders | None) -> CellBorders | None:
+    if base is None:
+        return override
+    if override is None:
+        return base
+    return CellBorders(
+        top=override.top if override.top is not None else base.top,
+        bottom=override.bottom if override.bottom is not None else base.bottom,
+        left=override.left if override.left is not None else base.left,
+        right=override.right if override.right is not None else base.right,
+    )
+
+
+def _twips_to_pt(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        return int(raw) / 20.0
+    except ValueError:
+        return None
+
+
+def _parse_width_el_pt(el, ref_width_pt: float = 480.0) -> float | None:
+    if el is None:
+        return None
+    raw = el.get(qn("w:w"))
+    if not raw:
+        return None
+    wtype = (el.get(qn("w:type")) or "dxa").lower()
+    if wtype == "dxa":
+        return _twips_to_pt(raw)
+    if wtype == "pct":
+        try:
+            # OOXML : cinquantièmes de pourcent (5000 = 100%)
+            return ref_width_pt * (int(raw) / 5000.0)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_tc_width_pt(tcpr, ref_width_pt: float = 480.0) -> float | None:
+    if tcpr is None:
+        return None
+    return _parse_width_el_pt(tcpr.find(qn("w:tcW")), ref_width_pt=ref_width_pt)
+
+
+def _parse_margins(mar_el) -> tuple[float | None, float | None, float | None, float | None]:
+    if mar_el is None:
+        return None, None, None, None
+
+    def _side(tag: str, alt: str | None = None) -> float | None:
+        el = mar_el.find(qn(tag))
+        if el is None and alt is not None:
+            el = mar_el.find(qn(alt))
+        if el is None:
+            return None
+        return _twips_to_pt(el.get(qn("w:w")))
+
+    return (
+        _side("w:top"),
+        _side("w:bottom"),
+        _side("w:left", "w:start"),
+        _side("w:right", "w:end"),
+    )
+
+
+def _style_table_defaults(
+    table: DocxTable,
+) -> tuple[CellBorders | None, BorderSide | None, BorderSide | None, str | None]:
+    borders = None
+    inside_h = None
+    inside_v = None
+    shading = None
+    style = getattr(table, "style", None)
+    for s in _walk_style_chain(style):
+        el = getattr(s, "element", None)
+        if el is None:
+            continue
+        tblpr = el.find(qn("w:tblPr"))
+        if tblpr is not None:
+            b_el = tblpr.find(qn("w:tblBorders"))
+            if b_el is not None:
+                sb, sih, siv = _parse_borders_el(b_el)
+                borders = _merge_borders(sb, borders)
+                if inside_h is None:
+                    inside_h = sih
+                if inside_v is None:
+                    inside_v = siv
+            if shading is None:
+                shd_el = tblpr.find(qn("w:shd"))
+                if shd_el is not None:
+                    fill = shd_el.get(qn("w:fill"))
+                    if fill and fill.lower() not in ("auto", ""):
+                        shading = _clean_hex_color(fill)
+        tcpr = el.find(qn("w:tcPr"))
+        if tcpr is not None and shading is None:
+            shd_el = tcpr.find(qn("w:shd"))
+            if shd_el is not None:
+                fill = shd_el.get(qn("w:fill"))
+                if fill and fill.lower() not in ("auto", ""):
+                    shading = _clean_hex_color(fill)
+    return borders, inside_h, inside_v, shading
 
 
 def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
@@ -480,17 +737,93 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
     col_widths_pt: list[float] = []
     if grid is not None:
         for gridcol in grid.findall(qn("w:gridCol")):
-            w = gridcol.get(qn("w:w"))
-            col_widths_pt.append((int(w) / 20.0) if w else 72.0)  # twips -> pt
+            w = _twips_to_pt(gridcol.get(qn("w:w")))
+            col_widths_pt.append(w if w and w > 0 else 72.0)
+
+    style_borders, style_ih, style_iv, style_shd = _style_table_defaults(table)
+    tbl_borders = style_borders
+    tbl_ih = style_ih
+    tbl_iv = style_iv
+    default_mar: tuple[float | None, float | None, float | None, float | None] = (
+        None,
+        None,
+        None,
+        None,
+    )
+    tbl_shd = style_shd
+    tbl_width_pt: float | None = None
+    tbl_indent_pt: float = 0.0
+
+    tblpr = tbl.find(qn("w:tblPr"))
+    if tblpr is not None:
+        tbl_width_pt = _parse_width_el_pt(tblpr.find(qn("w:tblW")), ref_width_pt=480.0)
+        tbl_ind_val = _parse_width_el_pt(tblpr.find(qn("w:tblInd")), ref_width_pt=480.0)
+        if tbl_ind_val is not None and tbl_ind_val > 0:
+            tbl_indent_pt = tbl_ind_val
+        b_el = tblpr.find(qn("w:tblBorders"))
+        if b_el is not None:
+            db, dih, div = _parse_borders_el(b_el)
+            tbl_borders = _merge_borders(tbl_borders, db)
+            if dih is not None:
+                tbl_ih = dih
+            if div is not None:
+                tbl_iv = div
+        mar_el = tblpr.find(qn("w:tblCellMar"))
+        if mar_el is not None:
+            default_mar = _parse_margins(mar_el)
+        shd_el = tblpr.find(qn("w:shd"))
+        if shd_el is not None:
+            fill = shd_el.get(qn("w:fill"))
+            if fill and fill.lower() not in ("auto", ""):
+                cleaned = _clean_hex_color(fill)
+                if cleaned:
+                    tbl_shd = cleaned
+
+    ref_w = tbl_width_pt if (tbl_width_pt and tbl_width_pt > 0) else 480.0
 
     rows_out: list[TableRow] = []
     for tr in tbl.findall(qn("w:tr")):
+        row_height_pt: float | None = None
+        height_rule: str | None = None
+        is_header = False
+        grid_before = 0
+        grid_after = 0
+        trpr = tr.find(qn("w:trPr"))
+        if trpr is not None:
+            th_el = trpr.find(qn("w:trHeight"))
+            if th_el is not None:
+                row_height_pt = _twips_to_pt(th_el.get(qn("w:val")))
+                hr = th_el.get(qn("w:hRule"))
+                if hr:
+                    height_rule = hr.strip()
+            hdr_el = trpr.find(qn("w:tblHeader"))
+            if hdr_el is not None:
+                val = (hdr_el.get(qn("w:val")) or "true").lower()
+                is_header = val not in ("0", "false", "off")
+            gb_el = trpr.find(qn("w:gridBefore"))
+            if gb_el is not None:
+                try:
+                    grid_before = max(0, int(gb_el.get(qn("w:val")) or 0))
+                except ValueError:
+                    grid_before = 0
+            ga_el = trpr.find(qn("w:gridAfter"))
+            if ga_el is not None:
+                try:
+                    grid_after = max(0, int(ga_el.get(qn("w:val")) or 0))
+                except ValueError:
+                    grid_after = 0
+
         cells_out: list[TableCell] = []
         for tc in tr.findall(qn("w:tc")):
             tcpr = tc.find(qn("w:tcPr"))
             gridspan = 1
             is_continuation = False
-            shading_hex = None
+            shading_hex: str | None = None
+            v_align: str | None = None
+            cell_borders: CellBorders | None = None
+            cell_width_pt: float | None = None
+            pad_top, pad_bottom, pad_left, pad_right = default_mar
+
             if tcpr is not None:
                 gs_el = tcpr.find(qn("w:gridSpan"))
                 if gs_el is not None:
@@ -506,7 +839,23 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
                 if shd_el is not None:
                     fill = shd_el.get(qn("w:fill"))
                     if fill and fill.lower() not in ("auto", ""):
-                        shading_hex = fill
+                        shading_hex = _clean_hex_color(fill)
+                va_el = tcpr.find(qn("w:vAlign"))
+                if va_el is not None:
+                    va_val = (va_el.get(qn("w:val")) or "").lower()
+                    if va_val in ("top", "center", "bottom"):
+                        v_align = va_val
+                cb_el = tcpr.find(qn("w:tcBorders"))
+                if cb_el is not None:
+                    cell_borders, _, _ = _parse_borders_el(cb_el)
+                cell_width_pt = _parse_tc_width_pt(tcpr, ref_width_pt=ref_w)
+                cmar_el = tcpr.find(qn("w:tcMar"))
+                if cmar_el is not None:
+                    ct, cb, cl, cr = _parse_margins(cmar_el)
+                    pad_top = ct if ct is not None else pad_top
+                    pad_bottom = cb if cb is not None else pad_bottom
+                    pad_left = cl if cl is not None else pad_left
+                    pad_right = cr if cr is not None else pad_right
 
             blocks: list[Block] = []
             if not is_continuation:
@@ -517,12 +866,51 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
                     ctx.warnings.append(f"Cellule de tableau illisible ignorée : {exc}")
 
             cells_out.append(TableCell(
-                blocks=blocks, col_span=gridspan,
-                is_merge_continuation=is_continuation, shading_hex=shading_hex,
+                blocks=blocks,
+                col_span=gridspan,
+                is_merge_continuation=is_continuation,
+                shading_hex=shading_hex,
+                v_align=v_align,
+                borders=cell_borders,
+                width_pt=cell_width_pt,
+                padding_top_pt=pad_top,
+                padding_bottom_pt=pad_bottom,
+                padding_left_pt=pad_left,
+                padding_right_pt=pad_right,
             ))
-        rows_out.append(TableRow(cells=cells_out))
+        rows_out.append(TableRow(
+            cells=cells_out,
+            height_pt=row_height_pt,
+            is_header=is_header,
+            height_rule=height_rule,
+            grid_before=grid_before,
+            grid_after=grid_after,
+        ))
 
-    return Table(rows=rows_out, col_widths_pt=col_widths_pt)
+    if not col_widths_pt and rows_out:
+        # Выбираем строку с наибольшим числом отдельных ячеек для оценки ширин
+        best_row = max(rows_out, key=lambda r: len(r.cells))
+        for cell in best_row.cells:
+            w_each = (
+                (cell.width_pt / cell.col_span)
+                if (cell.width_pt and cell.width_pt > 0)
+                else 72.0
+            )
+            col_widths_pt.extend([w_each] * cell.col_span)
+
+    if not tbl_width_pt and col_widths_pt:
+        tbl_width_pt = sum(col_widths_pt)
+
+    return Table(
+        rows=rows_out,
+        col_widths_pt=col_widths_pt,
+        borders=tbl_borders,
+        inside_h=tbl_ih,
+        inside_v=tbl_iv,
+        default_shading_hex=tbl_shd,
+        width_pt=tbl_width_pt,
+        indent_left_pt=tbl_indent_pt,
+    )
 
 
 # --------------------------------------------------------------------------

@@ -29,6 +29,7 @@ block_cipher = None
 # Idem pour pdf2docx lui-même, qui charge certains sous-modules dynamiquement.
 _np_datas, _np_binaries, _np_hidden = collect_all("numpy")
 _p2d_datas, _p2d_binaries, _p2d_hidden = collect_all("pdf2docx")
+_xl_datas, _xl_binaries, _xl_hidden = collect_all("openpyxl")
 
 # Résolu explicitement en Python plutôt que via un motif glob confié à
 # PyInstaller : ça garantit que chaque police manquante ferait échouer le
@@ -74,15 +75,17 @@ EXCLUDES = [
 a = Analysis(
     ["app.py"],
     pathex=[],
-    binaries=_np_binaries + _p2d_binaries,
-    datas=FONT_DATAS + _np_datas + _p2d_datas,
+    binaries=_np_binaries + _p2d_binaries + _xl_binaries,
+    datas=FONT_DATAS + _np_datas + _p2d_datas + _xl_datas,
     # binaries : extensions C de numpy/pdf2docx, indispensables au runtime figé
     hiddenimports=[
         "colibri_converter.engine", "colibri_converter.gui",
         "colibri_converter.validate", "colibri_converter.cli",
         "colibri_converter.branding", "colibri_converter.paths",
         "colibri_converter.render", "colibri_converter.render.ooxml_parser",
-        "colibri_converter.render.pdf_writer", "colibri_converter.render.worker",
+        "colibri_converter.render.pdf_writer", "colibri_converter.render.xlsx_writer",
+        "colibri_converter.render.html_writer", "colibri_converter.render.office_html",
+        "colibri_converter.render.worker",
         "colibri_converter.render.font_resolver", "colibri_converter.render.image_extractor",
         "colibri_converter.render.isolation", "colibri_converter.render.model",
         "PySide6.QtSvg",         # rendu du logo : non détecté automatiquement
@@ -90,7 +93,8 @@ a = Analysis(
         "reportlab.pdfbase.pdfmetrics", "reportlab.pdfbase.ttfonts",
         "reportlab.platypus", "PIL", "PIL.Image",
         "multiprocessing.spawn",  # les workers isolés utilisent le mode spawn
-    ] + _np_hidden + _p2d_hidden,
+        "openpyxl", "et_xmlfile",
+    ] + _np_hidden + _p2d_hidden + _xl_hidden,
     hookspath=[],
     runtime_hooks=[],
     excludes=EXCLUDES,
