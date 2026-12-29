@@ -134,12 +134,16 @@ class Worker(QObject):
         output_format: str = "auto",
         sheet_per_table: bool = False,
         xlsx_engine: str = "builtin",
+        ocr_engine: str = "auto",
+        ocr_sort: str = "auto",
     ) -> None:
         super().__init__()
         self._files = files
         self._output_format = output_format
         self._sheet_per_table = sheet_per_table
         self._xlsx_engine = xlsx_engine
+        self._ocr_engine = ocr_engine
+        self._ocr_sort = ocr_sort
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -154,7 +158,10 @@ class Worker(QObject):
                     break
                 self.progress.emit(index, total, src.name)
                 try:
-                    kwargs: dict = {}
+                    kwargs: dict = {
+                        "ocr_engine": self._ocr_engine,
+                        "ocr_sort": self._ocr_sort,
+                    }
                     if self._output_format == "xlsx":
                         kwargs["output_format"] = "xlsx"
                         kwargs["sheet_per_table"] = self._sheet_per_table
@@ -221,7 +228,7 @@ class DropZone(QFrame):
             f"color:{B.INK}; font-size:15px; font-weight:600; background:transparent;"
         )
 
-        subtitle = QLabel("Word → PDF   ·   PDF → Word   ·   Word / PDF → Excel (.xlsx)")
+        subtitle = QLabel("Word · PDF · Сканы (PNG/JPG/TIFF)  →  Word / PDF / Excel (.xlsx)")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         subtitle.setStyleSheet(
             f"color:{B.INK_SOFT}; font-size:12px; background:transparent;"
@@ -353,6 +360,35 @@ class MainWindow(QWidget):
         self.xlsx_engine_row.setVisible(False)
         root.addWidget(self.xlsx_engine_row)
 
+        ocr_row = QHBoxLayout()
+        ocr_row.setSpacing(10)
+
+        ocr_label = QLabel("OCR (CPU):")
+        ocr_label.setObjectName("modeLabel")
+        ocr_row.addWidget(ocr_label)
+
+        self.ocr_engine_combo = QComboBox()
+        self.ocr_engine_combo.addItem("Авто (Indra CPU → ocrmypdf)", "auto")
+        self.ocr_engine_combo.addItem("Indra ONNX (CPU, офлайн)", "indra")
+        self.ocr_engine_combo.addItem("ocrmypdf + Tesseract", "ocrmypdf")
+        self.ocr_engine_combo.setMinimumWidth(210)
+        ocr_row.addWidget(self.ocr_engine_combo)
+
+        sort_label = QLabel("Порядок блоков:")
+        sort_label.setObjectName("modeLabel")
+        ocr_row.addWidget(sort_label)
+
+        self.ocr_sort_combo = QComboBox()
+        self.ocr_sort_combo.addItem("Авто (bbox / колонки)", "auto")
+        self.ocr_sort_combo.addItem("Сверху вниз (y0, x0)", "row")
+        self.ocr_sort_combo.addItem("По колонкам (XY-cut)", "xycut")
+        self.ocr_sort_combo.addItem("Как вернула Indra", "indra")
+        self.ocr_sort_combo.setMinimumWidth(195)
+        ocr_row.addWidget(self.ocr_sort_combo)
+
+        ocr_row.addStretch()
+        root.addLayout(ocr_row)
+
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         root.addWidget(self.progress)
@@ -368,7 +404,7 @@ class MainWindow(QWidget):
 
         footer = QLabel(
             "Готовый файл сохраняется рядом с исходным. "
-            "Все операции выполняются локально — данные не покидают ваш компьютер."
+            "Все операции выполняются локально (портативно с флешки при наличии models\indra) — данные не покидают компьютер."
         )
         footer.setObjectName("footer")
         footer.setWordWrap(True)
@@ -438,6 +474,8 @@ class MainWindow(QWidget):
         output_format = self.mode_combo.currentData() or "auto"
         sheet_per_table = self.sheet_per_table_cb.isChecked()
         xlsx_engine = self.xlsx_engine_combo.currentData() or "builtin"
+        ocr_engine = self.ocr_engine_combo.currentData() or "auto"
+        ocr_sort = self.ocr_sort_combo.currentData() or "auto"
 
         self.output.clear()
         self.progress.setVisible(True)
@@ -450,6 +488,8 @@ class MainWindow(QWidget):
             output_format=output_format,
             sheet_per_table=sheet_per_table,
             xlsx_engine=xlsx_engine,
+            ocr_engine=ocr_engine,
+            ocr_sort=ocr_sort,
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)

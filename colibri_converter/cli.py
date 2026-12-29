@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .engine import SUPPORTED_INPUT, ConversionError, convert, safe_output_path
+from .engine import IMAGE_INPUT, SUPPORTED_INPUT, ConversionError, convert, safe_output_path
 from .validate import audit
 
 
@@ -68,7 +68,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--ocr-lang",
         default="rus+eng",
-        help="Языки OCR (по умолчанию rus+eng)",
+        help="Языки OCR для ocrmypdf/Tesseract (по умолчанию rus+eng)",
+    )
+    p.add_argument(
+        "--ocr-engine",
+        choices=("auto", "indra", "ocrmypdf"),
+        default="auto",
+        help=(
+            "Движок OCR: auto (портативная Indra ONNX при наличии, иначе ocrmypdf), "
+            "indra (Indra на CPU без llama-server), ocrmypdf (Tesseract)"
+        ),
+    )
+    p.add_argument(
+        "--ocr-sort",
+        choices=("auto", "row", "xycut", "indra"),
+        default="auto",
+        help=(
+            "Порядок блоков Indra: auto (выбирает по структуре страницы), "
+            "row (сверху вниз, слева направо), xycut (колонки), indra (как вернула Indra)"
+        ),
+    )
+    p.add_argument(
+        "--ocr-threads",
+        type=int,
+        default=None,
+        help="Число потоков CPU для Indra ONNX (по умолчанию авто, до 8)",
+    )
+    p.add_argument(
+        "--ocr-model-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Путь к локальной папке ONNX-моделей Indra "
+            "(по умолчанию автопоиск models/indra рядом с exe)"
+        ),
     )
     p.add_argument(
         "--no-sanitize",
@@ -132,7 +165,7 @@ def _target(src: Path, outdir: Path, overwrite: bool, output_format: str) -> Pat
     elif output_format == "docx":
         ext = ".docx"
     else:
-        ext = ".docx" if src.suffix.lower() == ".pdf" else ".pdf"
+        ext = ".docx" if (src.suffix.lower() == ".pdf" or src.suffix.lower() in IMAGE_INPUT) else ".pdf"
     if overwrite:
         return outdir / (src.stem + ext)
     return safe_output_path(src, ext, outdir)
@@ -149,8 +182,16 @@ def _one(src: Path, args) -> tuple[Path, bool, str]:
                 kwargs["xlsx_engine"] = args.xlsx_engine
             elif args.via_html:
                 kwargs["xlsx_engine"] = "auto"
-        if src.suffix.lower() == ".pdf":
-            kwargs.update(ocr=args.ocr, ocr_lang=args.ocr_lang)
+        ext_low = src.suffix.lower()
+        if ext_low == ".pdf" or ext_low in IMAGE_INPUT:
+            kwargs.update(
+                ocr=args.ocr,
+                ocr_lang=args.ocr_lang,
+                ocr_engine=args.ocr_engine,
+                ocr_sort=args.ocr_sort,
+                ocr_threads=args.ocr_threads,
+                ocr_model_dir=args.ocr_model_dir,
+            )
         else:
             kwargs.update(pdfa=args.pdfa, sanitize=not args.no_sanitize)
 

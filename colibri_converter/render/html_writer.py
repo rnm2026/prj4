@@ -519,9 +519,9 @@ class _HtmlTableParser(HTMLParser):
                 self._cur_cell["text_styles"].append(self._merged_style())
             return
 
-        if t in ("p", "h1", "h2", "h3", "h4", "div") and self._in_table == 0:
+        if t in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "div") and self._in_table == 0:
             p_css = dict(css)
-            if t in ("h1", "h2", "h3"):
+            if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
                 p_css.setdefault("font-weight", "bold")
             self._cur_para = {"style": p_css, "parts": [], "styles": []}
         elif t == "br" and self._cur_para is not None:
@@ -548,7 +548,7 @@ class _HtmlTableParser(HTMLParser):
             if self._cur_table is not None and self._cur_row["cells"]:
                 self._cur_table["rows"].append(self._cur_row)
             self._cur_row = None
-        elif t in ("p", "h1", "h2", "h3", "h4", "div") and self._cur_para is not None:
+        elif t in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "div") and self._cur_para is not None:
             txt = "".join(self._cur_para["parts"]).strip()
             if txt:
                 self.blocks.append(("para", self._cur_para))

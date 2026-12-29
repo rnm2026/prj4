@@ -990,3 +990,188 @@ def test_cli_xlsx_engine_choices():
     assert engine._resolve_xlsx_engine("office_html", False) == "office_html"
     with pytest.raises(ConversionError):
         engine._resolve_xlsx_engine("unknown_engine", False)
+
+
+# ---------------------------------------------------------------------------
+# Портативный локальный OCR Indra (ONNX Runtime на CPU) + сортировка bbox
+# ---------------------------------------------------------------------------
+
+
+def test_indra_sort_blocks_row_single_column():
+    from colibri_converter.render.indra_ocr import OcrBlock, sort_blocks_by_bbox
+
+    blocks = [
+        OcrBlock("Text", (40, 420, 500, 460), "Итого к оплате: 15 000 руб.", reading_order=0),
+        OcrBlock(
+            "Table",
+            (40, 180, 550, 390),
+            "<table><tr><th>Позиция</th><th>Сумма</th></tr><tr><td>Аренда</td><td>15000</td></tr></table>",
+            reading_order=1,
+        ),
+        OcrBlock("SectionHeader", (40, 30, 550, 70), "# Счёт № 42", reading_order=2),
+        OcrBlock("Text", (320, 95, 550, 130), "Дата: 28.12.2026", reading_order=3),
+        OcrBlock("Text", (40, 98, 280, 132), "Поставщик: ООО Ромашка", reading_order=4),
+    ]
+
+    ordered = sort_blocks_by_bbox(blocks, 600, 800, mode="auto")
+    assert "Счёт № 42" in ordered[0].content
+    assert "Поставщик" in ordered[1].content
+    assert "Дата:" in ordered[2].content
+    assert "<table" in ordered[3].content
+    assert "Итого к оплате" in ordered[4].content
+
+    raw = sort_blocks_by_bbox(blocks, 600, 800, mode="indra")
+    assert "Итого к оплате" in raw[0].content
+
+
+def test_indra_sort_blocks_xycut_multicolumn():
+    from colibri_converter.render.indra_ocr import OcrBlock, sort_blocks_by_bbox
+
+    blocks = [
+        OcrBlock("Table", (40, 500, 560, 680), "<table><tr><td>Итого</td></tr></table>", reading_order=0),
+        OcrBlock("Text", (320, 240, 560, 360), "Правая 2", reading_order=1),
+        OcrBlock("Text", (40, 240, 270, 360), "Левая 2", reading_order=2),
+        OcrBlock("Text", (320, 110, 560, 220), "Правая 1", reading_order=3),
+        OcrBlock("SectionHeader", (40, 30, 560, 80), "# Заголовок", reading_order=4),
+        OcrBlock("Text", (40, 110, 270, 220), "Левая 1", reading_order=5),
+    ]
+
+    ordered = sort_blocks_by_bbox(blocks, 600, 800, mode="auto")
+    assert [b.content for b in ordered] == [
+        "# Заголовок",
+        "Левая 1",
+        "Левая 2",
+        "Правая 1",
+        "Правая 2",
+        "<table><tr><td>Итого</td></tr></table>",
+    ]
+
+
+def test_indra_markdown_tables_sanitize():
+    from colibri_converter.render.indra_ocr import OcrBlock, OcrPage, pages_to_html
+
+    page = OcrPage(
+        index=0,
+        width=600,
+        height=800,
+        blocks=[
+            OcrBlock("SectionHeader", (40, 20, 550, 60), "## Отчёт **2026**"),
+            OcrBlock("Text", (40, 90, 550, 170), "- Первый\n- Второй\n<script>alert(1)</script>"),
+            OcrBlock(
+                "Table",
+                (40, 200, 550, 340),
+                '<table><tr><th colspan="2" onclick="evil()">Шапка</th></tr><tr><td>А</td><td>100</td></tr></table>',
+            ),
+        ],
+    )
+    out = pages_to_html([page], title="Тест <1>", sort_mode="row")
+    assert "<script" not in out
+    assert "alert(1)" not in out
+    assert "onclick" not in out
+    assert "<h2>Отчёт <b>2026</b></h2>" in out
+    assert "<p>• Первый</p>" in out
+    assert "<p>• Второй</p>" in out
+    assert 'colspan="2"' in out
+    assert "<title>Тест &lt;1&gt;</title>" in out
+
+
+def test_indra_portable_model_dir_detection(tmp_path, monkeypatch):
+    from colibri_converter.render.indra_ocr import find_portable_model_dir
+
+    model_dir = tmp_path / "models" / "indra"
+    model_dir.mkdir(parents=True)
+    (model_dir / "rec.onnx").write_bytes(b"onnx")
+
+    found = find_portable_model_dir(model_dir)
+    assert found == model_dir.resolve()
+
+    monkeypatch.setenv("INDRA_OCR_MODEL_DIR", str(model_dir))
+    assert find_portable_model_dir() == model_dir.resolve()
+
+
+def test_indra_json_load_and_export_docx_xlsx(tmp_path):
+    import json
+
+    docx = pytest.importorskip("docx")
+    openpyxl = pytest.importorskip("openpyxl")
+    from colibri_converter.render.indra_ocr import indra_json_to_docx, indra_json_to_xlsx
+
+    payload = {
+        "pages": [
+            {
+                "width": 600,
+                "height": 800,
+                "blocks": [
+                    {
+                        "label": "Table",
+                        "bbox": [40, 180, 560, 340],
+                        "reading_order": 0,
+                        "text": (
+                            '<table><tr><th colspan="2">Сводка</th></tr>'
+                            "<tr><td>Товар</td><td>1234.5</td></tr></table>"
+                        ),
+                    },
+                    {
+                        "label": "SectionHeader",
+                        "bbox": [40, 40, 560, 90],
+                        "reading_order": 1,
+                        "text": "# Отчёт за декабрь",
+                    },
+                ],
+            }
+        ]
+    }
+    src_json = tmp_path / "results.json"
+    src_json.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    out_docx = tmp_path / "out.docx"
+    indra_json_to_docx(src_json, out_docx, sort_mode="auto")
+    doc = docx.Document(str(out_docx))
+    assert any("Отчёт за декабрь" in p.text for p in doc.paragraphs)
+    assert len(doc.tables) == 1
+    assert "Сводка" in doc.tables[0].cell(0, 0).text
+
+    out_xlsx = tmp_path / "out.xlsx"
+    indra_json_to_xlsx(src_json, out_xlsx, sort_mode="auto")
+    wb = openpyxl.load_workbook(str(out_xlsx))
+    ws = wb.active
+    values = [c.value for row in ws.iter_rows() for c in row if c.value is not None]
+    assert "Отчёт за декабрь" in values
+    assert "Сводка" in values
+    assert 1234.5 in values
+
+
+def test_indra_missing_dependency_error(tmp_path, monkeypatch):
+    from colibri_converter.engine import ConversionError, image_to_xlsx
+    from colibri_converter.render import indra_ocr
+
+    PIL_Image = pytest.importorskip("PIL.Image")
+    img_path = tmp_path / "scan.png"
+    PIL_Image.new("RGB", (200, 100), "white").save(img_path)
+
+    def _fail(*_args, **_kwargs):
+        raise indra_ocr.IndraUnavailableError("Пакет indra-ocr не установлен.")
+
+    monkeypatch.setattr(indra_ocr, "_default_indra_runner", _fail)
+    with pytest.raises(ConversionError, match="indra-ocr"):
+        image_to_xlsx(img_path, tmp_path / "out.xlsx")
+
+
+def test_cli_accepts_indra_flags():
+    from colibri_converter.cli import build_parser
+
+    args = build_parser().parse_args(
+        [
+            "--to", "xlsx",
+            "--ocr-engine", "indra",
+            "--ocr-sort", "xycut",
+            "--ocr-threads", "4",
+            "--ocr-model-dir", "models/indra",
+            "scan.pdf",
+        ]
+    )
+    assert args.output_format == "xlsx"
+    assert args.ocr_engine == "indra"
+    assert args.ocr_sort == "xycut"
+    assert args.ocr_threads == 4
+    assert str(args.ocr_model_dir) == "models/indra"

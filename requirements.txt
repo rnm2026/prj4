@@ -21,3 +21,7 @@ scikit-image>=0.24
 
 # Optionnel : OCR des PDF scannés (requiert le binaire tesseract)
 # ocrmypdf>=16.0
+
+# Optionnel : портативный локальный OCR Indra (datalab-to/indra, ONNX Runtime на CPU)
+# Без llama-server, Docker и PyTorch. Для флешки положите веса в папку models/indra рядом с exe.
+# indra-ocr

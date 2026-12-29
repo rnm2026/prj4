@@ -32,6 +32,7 @@ dependencies = [
 [project.optional-dependencies]
 audit = ["scikit-image>=0.24"]   # numpy est déjà une dépendance requise
 ocr = ["ocrmypdf>=16.0"]
+indra = ["indra-ocr"]
 dev = ["pytest>=8", "ruff>=0.6", "bandit>=1.7", "pyinstaller>=6.10"]
 
 [project.scripts]

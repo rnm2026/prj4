@@ -18,6 +18,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .render import indra_ocr
 from .render import worker as render_worker
 from .render.isolation import WorkerFailed, apply_worker_limits, run_isolated
 
@@ -848,18 +849,138 @@ def _recover_missing_images(source_pdf: Path, docx_path: Path) -> int:
     return recovered
 
 
+OCR_ENGINES = ("auto", "indra", "ocrmypdf")
+OCR_SORT_MODES = indra_ocr.OCR_SORT_MODES
+IMAGE_INPUT = set(indra_ocr.IMAGE_EXTENSIONS)
+
+
+def _resolve_ocr_engine(ocr_engine: str | None) -> str:
+    eng = (ocr_engine or "auto").strip().lower()
+    if eng not in OCR_ENGINES:
+        raise ConversionError(
+            f"Неизвестный OCR-движок: {ocr_engine!r}. "
+            f"Допустимые значения: {', '.join(OCR_ENGINES)}."
+        )
+    return eng
+
+
+def _run_indra_to_docx(
+    source: Path,
+    output: Path,
+    *,
+    pages: tuple[int, int] | None,
+    ocr_sort: str,
+    ocr_threads: int | None,
+    ocr_model_dir: Path | str | None,
+    started: float,
+) -> ConversionResult:
+    try:
+        html_text, _num_pages, warnings = indra_ocr.ocr_to_html(
+            source,
+            title=source.stem,
+            pages=pages,
+            threads=ocr_threads,
+            model_dir=ocr_model_dir,
+            sort_mode=ocr_sort,
+        )
+    except indra_ocr.IndraUnavailableError as exc:
+        raise ConversionError(str(exc)) from None
+    output.parent.mkdir(parents=True, exist_ok=True)
+    indra_ocr.html_to_docx(html_text, output)
+    return ConversionResult(
+        source=source,
+        output=output,
+        backend=f"indra-ocr CPU (bbox: {ocr_sort}) → python-docx",
+        duration_s=time.monotonic() - started,
+        warnings=warnings,
+        ocr_applied=True,
+    )
+
+
+def _run_indra_to_xlsx(
+    source: Path,
+    output: Path,
+    *,
+    pages: tuple[int, int] | None,
+    ocr_sort: str,
+    ocr_threads: int | None,
+    ocr_model_dir: Path | str | None,
+    xlsx_engine: str,
+    timeout: int,
+    started: float,
+) -> ConversionResult:
+    from .render import html_writer, office_html
+
+    try:
+        html_text, _num_pages, warnings = indra_ocr.ocr_to_html(
+            source,
+            title=source.stem,
+            pages=pages,
+            threads=ocr_threads,
+            model_dir=ocr_model_dir,
+            sort_mode=ocr_sort,
+        )
+    except indra_ocr.IndraUnavailableError as exc:
+        raise ConversionError(str(exc)) from None
+
+    with tempfile.TemporaryDirectory(prefix="pdfconv_indra_") as tmp:
+        inter_html = Path(tmp) / "indra.html"
+        produced = Path(tmp) / "output.xlsx"
+        inter_html.write_text(html_text, encoding="utf-8")
+
+        if xlsx_engine == "office_html":
+            if os.name != "nt":
+                raise ConversionError(
+                    "Режим Microsoft Office доступен только в Windows."
+                )
+            if not office_html.excel_html_to_xlsx(inter_html, produced, timeout=timeout):
+                raise ConversionError(
+                    "Microsoft Excel недоступен через COM для импорта HTML от Indra."
+                )
+            backend = f"indra-ocr CPU (bbox: {ocr_sort}) → Excel COM"
+        else:
+            used_excel = False
+            if xlsx_engine == "auto" and os.name == "nt":
+                used_excel = office_html.excel_html_to_xlsx(
+                    inter_html, produced, timeout=timeout
+                )
+            if used_excel:
+                backend = f"indra-ocr CPU (bbox: {ocr_sort}) → Excel COM"
+            else:
+                html_writer.html_to_xlsx(
+                    inter_html, produced, sheet_title=source.stem or "Документ"
+                )
+                backend = f"indra-ocr CPU (bbox: {ocr_sort}) → openpyxl"
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(produced), str(output))
+
+    return ConversionResult(
+        source=source,
+        output=output,
+        backend=backend,
+        duration_s=time.monotonic() - started,
+        warnings=warnings,
+        ocr_applied=True,
+    )
+
 def pdf_to_docx(
     source: Path,
     output: Path | None = None,
     *,
     ocr: str = "auto",
-    ocr_lang: str = "fra+eng",
+    ocr_lang: str = "rus+eng",
+    ocr_engine: str = "auto",
+    ocr_sort: str = "auto",
+    ocr_threads: int | None = None,
+    ocr_model_dir: Path | str | None = None,
     pages: tuple[int, int] | None = None,
     timeout: int = 600,
 ) -> ConversionResult:
-    """Reconstruit un .docx à partir d'un PDF (heuristique de mise en page)."""
+    """Конвертирует PDF в .docx (портативный OCR Indra на CPU + bbox и ocrmypdf)."""
     source = _check_input(source)
     output = Path(output) if output else safe_output_path(source, ".docx")
+    chosen_ocr = _resolve_ocr_engine(ocr_engine)
     started = time.monotonic()
     warnings: list[str] = []
     ocr_applied = False
@@ -870,9 +991,34 @@ def pdf_to_docx(
         shutil.copy2(source, working)
 
         density = _text_density(working)
+        need_ocr = (
+            ocr == "always"
+            or (ocr == "auto" and density is not None and density < 25)
+        )
         if density is None:
-            warnings.append("Analyse de la couche texte impossible.")
-        elif ocr == "always" or (ocr == "auto" and density < 25):
+            warnings.append("Не удалось проанализировать текстовый слой PDF.")
+        elif need_ocr:
+            use_indra = chosen_ocr == "indra" or (
+                chosen_ocr == "auto" and indra_ocr.is_available()
+            )
+            if use_indra:
+                try:
+                    return _run_indra_to_docx(
+                        working,
+                        output,
+                        pages=pages,
+                        ocr_sort=ocr_sort,
+                        ocr_threads=ocr_threads,
+                        ocr_model_dir=ocr_model_dir,
+                        started=started,
+                    )
+                except ConversionError as exc:
+                    if chosen_ocr == "indra":
+                        raise
+                    warnings.append(
+                        f"Indra OCR недоступна ({exc}) — пробуем ocrmypdf."
+                    )
+
             try:
                 ocred = tmp_path / "ocr.pdf"
                 code, _, err = _run_guarded(
@@ -884,15 +1030,15 @@ def pdf_to_docx(
                 if code == 0 and ocred.is_file():
                     working, ocr_applied = ocred, True
                     warnings.append(
-                        "Document scanné : OCR appliqué. "
-                        "Relecture humaine indispensable."
+                        "Обнаружен скан: применён OCR (ocrmypdf + Tesseract). "
+                        "Рекомендуется ручная проверка."
                     )
                 else:
-                    warnings.append(f"OCR en échec : {(err or '').strip()[-200:]}")
+                    warnings.append(f"Ошибка OCR: {(err or '').strip()[-200:]}")
             except ConversionError as exc:
                 warnings.append(
-                    f"Document scanné mais OCR indisponible ({exc}). "
-                    "Le résultat contiendra surtout des images."
+                    f"Обнаружен скан, но OCR недоступен ({exc}). "
+                    "Результат будет содержать преимущественно изображения."
                 )
 
         staging = tmp_path / "out.docx"
@@ -1079,6 +1225,10 @@ def pdf_to_xlsx(
     *,
     ocr: str = "auto",
     ocr_lang: str = "rus+eng",
+    ocr_engine: str = "auto",
+    ocr_sort: str = "auto",
+    ocr_threads: int | None = None,
+    ocr_model_dir: Path | str | None = None,
     pages: tuple[int, int] | None = None,
     sheet_per_table: bool = False,
     via_html: bool = False,
@@ -1086,16 +1236,40 @@ def pdf_to_xlsx(
     sanitize: bool = True,
     timeout: int = 600,
 ) -> ConversionResult:
-    """Конвертирует PDF в Excel (.xlsx) через промежуточный DOCX выбранным движком."""
+    """Конвертирует PDF в Excel (.xlsx) напрямую через Indra HTML (CPU) или через DOCX."""
     source = _check_input(source)
     if source.suffix.lower() != ".pdf":
         raise ConversionError(
             f"Формат {source.suffix or '(без расширения)'} не поддерживается для PDF → XLSX."
         )
     chosen = _resolve_xlsx_engine(xlsx_engine, via_html)
+    chosen_ocr = _resolve_ocr_engine(ocr_engine)
     output = Path(output) if output else safe_output_path(source, ".xlsx")
     started = time.monotonic()
     warnings: list[str] = []
+
+    density = _text_density(source)
+    need_ocr = (
+        ocr == "always"
+        or (ocr == "auto" and density is not None and density < 25)
+    )
+    if need_ocr and (chosen_ocr == "indra" or (chosen_ocr == "auto" and indra_ocr.is_available())):
+        try:
+            return _run_indra_to_xlsx(
+                source,
+                output,
+                pages=pages,
+                ocr_sort=ocr_sort,
+                ocr_threads=ocr_threads,
+                ocr_model_dir=ocr_model_dir,
+                xlsx_engine=chosen,
+                timeout=min(timeout, 180),
+                started=started,
+            )
+        except ConversionError as exc:
+            if chosen_ocr == "indra":
+                raise
+            warnings.append(f"Indra OCR недоступна ({exc}) — пробуем ocrmypdf.")
 
     with tempfile.TemporaryDirectory(prefix="pdfconv_") as tmp:
         inter_docx = Path(tmp) / "intermediate.docx"
@@ -1104,6 +1278,10 @@ def pdf_to_xlsx(
             inter_docx,
             ocr=ocr,
             ocr_lang=ocr_lang,
+            ocr_engine="ocrmypdf" if (need_ocr and chosen_ocr == "auto") else chosen_ocr,
+            ocr_sort=ocr_sort,
+            ocr_threads=ocr_threads,
+            ocr_model_dir=ocr_model_dir,
             pages=pages,
             timeout=timeout,
         )
@@ -1128,9 +1306,114 @@ def pdf_to_xlsx(
     )
 
 
+def image_to_docx(
+    source: Path,
+    output: Path | None = None,
+    *,
+    ocr_sort: str = "auto",
+    ocr_threads: int | None = None,
+    ocr_model_dir: Path | str | None = None,
+    pages: tuple[int, int] | None = None,
+) -> ConversionResult:
+    """Распознаёт скан-изображение локальной Indra ONNX на CPU (с сортировкой bbox) в .docx."""
+    source = _check_input(source)
+    if source.suffix.lower() not in IMAGE_INPUT:
+        raise ConversionError(
+            f"Формат {source.suffix or '(без расширения)'} не является изображением."
+        )
+    output = Path(output) if output else safe_output_path(source, ".docx")
+    return _run_indra_to_docx(
+        source,
+        output,
+        pages=pages,
+        ocr_sort=ocr_sort,
+        ocr_threads=ocr_threads,
+            ocr_model_dir=ocr_model_dir,
+        started=time.monotonic(),
+    )
+
+
+def image_to_xlsx(
+    source: Path,
+    output: Path | None = None,
+    *,
+    ocr_sort: str = "auto",
+    ocr_threads: int | None = None,
+    ocr_model_dir: Path | str | None = None,
+    xlsx_engine: str | None = None,
+    via_html: bool = False,
+    pages: tuple[int, int] | None = None,
+    timeout: int = 180,
+) -> ConversionResult:
+    """Распознаёт скан-изображение локальной Indra ONNX на CPU напрямую в Excel (.xlsx)."""
+    source = _check_input(source)
+    if source.suffix.lower() not in IMAGE_INPUT:
+        raise ConversionError(
+            f"Формат {source.suffix or '(без расширения)'} не является изображением."
+        )
+    chosen = _resolve_xlsx_engine(xlsx_engine, via_html)
+    output = Path(output) if output else safe_output_path(source, ".xlsx")
+    return _run_indra_to_xlsx(
+        source,
+        output,
+        pages=pages,
+        ocr_sort=ocr_sort,
+        ocr_threads=ocr_threads,
+            ocr_model_dir=ocr_model_dir,
+        xlsx_engine=chosen,
+        timeout=timeout,
+        started=time.monotonic(),
+    )
+
+
+def image_to_pdf(
+    source: Path,
+    output: Path | None = None,
+) -> ConversionResult:
+    """Упаковывает изображение (или многостраничный TIFF) в PDF без потери качества."""
+    import io
+
+    import fitz  # PyMuPDF
+    from PIL import Image, ImageOps
+
+    source = _check_input(source)
+    if source.suffix.lower() not in IMAGE_INPUT:
+        raise ConversionError(
+            f"Формат {source.suffix or '(без расширения)'} не является изображением."
+        )
+    output = Path(output) if output else safe_output_path(source, ".pdf")
+    started = time.monotonic()
+
+    pdf = fitz.open()
+    try:
+        with Image.open(source) as im:
+            n_frames = getattr(im, "n_frames", 1)
+            for idx in range(n_frames):
+                if n_frames > 1:
+                    im.seek(idx)
+                upright = ImageOps.exif_transpose(im.convert("RGB"))
+                buf = io.BytesIO()
+                upright.save(buf, format="PNG")
+                w_pt = upright.width * 72.0 / 150.0
+                h_pt = upright.height * 72.0 / 150.0
+                page = pdf.new_page(width=w_pt, height=h_pt)
+                page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=buf.getvalue())
+        output.parent.mkdir(parents=True, exist_ok=True)
+        pdf.save(str(output))
+    finally:
+        pdf.close()
+
+    return ConversionResult(
+        source=source,
+        output=output,
+        backend="PyMuPDF (image → PDF)",
+        duration_s=time.monotonic() - started,
+    )
+
+
 # --------------------------------------------------------------------------
 
-SUPPORTED_INPUT = {".docx", ".pdf"}
+SUPPORTED_INPUT = {".docx", ".pdf"} | IMAGE_INPUT
 SUPPORTED_OUTPUT = {".pdf", ".docx", ".xlsx"}
 
 
@@ -1157,21 +1440,41 @@ def convert(
         kwargs.pop("xlsx_engine", None)
         kwargs.pop("sanitize", None)
         return pdf_to_docx(source, output, **kwargs)
+    if ext in IMAGE_INPUT:
+        if target_fmt == "xlsx":
+            return image_to_xlsx(
+                source,
+                output,
+                ocr_sort=kwargs.get("ocr_sort", "auto"),
+                ocr_threads=kwargs.get("ocr_threads"),
+                ocr_model_dir=kwargs.get("ocr_model_dir"),
+                xlsx_engine=kwargs.get("xlsx_engine"),
+                via_html=kwargs.get("via_html", False),
+                pages=kwargs.get("pages"),
+                timeout=kwargs.get("timeout", 180),
+            )
+        if target_fmt == "pdf":
+            return image_to_pdf(source, output)
+        return image_to_docx(
+            source,
+            output,
+            ocr_sort=kwargs.get("ocr_sort", "auto"),
+            ocr_threads=kwargs.get("ocr_threads"),
+                ocr_model_dir=kwargs.get("ocr_model_dir"),
+            pages=kwargs.get("pages"),
+        )
     if ext == ".docx":
         if target_fmt == "xlsx":
-            kwargs.pop("pdfa", None)
-            kwargs.pop("ocr", None)
-            kwargs.pop("ocr_lang", None)
-            kwargs.pop("pages", None)
+            for k in ("pdfa", "ocr", "ocr_lang", "ocr_engine", "ocr_sort", "ocr_threads", "ocr_model_dir", "pages"):
+                kwargs.pop(k, None)
             return docx_to_xlsx(source, output, **kwargs)
-        kwargs.pop("sheet_per_table", None)
-        kwargs.pop("via_html", None)
-        kwargs.pop("xlsx_engine", None)
-        kwargs.pop("ocr", None)
-        kwargs.pop("ocr_lang", None)
-        kwargs.pop("pages", None)
+        for k in (
+            "sheet_per_table", "via_html", "xlsx_engine",
+            "ocr", "ocr_lang", "ocr_engine", "ocr_sort", "ocr_threads", "ocr_model_dir", "pages",
+        ):
+            kwargs.pop(k, None)
         return docx_to_pdf(source, output, **kwargs)
     raise ConversionError(
-        f"Format non pris en charge : {ext or '(sans extension)'}. "
-        f"Attendu : {', '.join(sorted(SUPPORTED_INPUT))}"
+        f"Формат {ext or '(без расширения)'} не поддерживается. "
+        f"Ожидается: {', '.join(sorted(SUPPORTED_INPUT))}"
     )

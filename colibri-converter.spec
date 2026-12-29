@@ -31,6 +31,15 @@ _np_datas, _np_binaries, _np_hidden = collect_all("numpy")
 _p2d_datas, _p2d_binaries, _p2d_hidden = collect_all("pdf2docx")
 _xl_datas, _xl_binaries, _xl_hidden = collect_all("openpyxl")
 
+# Опционально: если indra-ocr установлен в окружении сборки, автоматически
+# включаем indra_ocr + onnxruntime для портативной сборки на флешку (ONEFILE=0).
+try:
+    _in_datas, _in_binaries, _in_hidden = collect_all("indra_ocr")
+    _ort_datas, _ort_binaries, _ort_hidden = collect_all("onnxruntime")
+except Exception:
+    _in_datas, _in_binaries, _in_hidden = [], [], []
+    _ort_datas, _ort_binaries, _ort_hidden = [], [], []
+
 # Résolu explicitement en Python plutôt que via un motif glob confié à
 # PyInstaller : ça garantit que chaque police manquante ferait échouer le
 # build tout de suite, au lieu d'un exécutable qui démarre mais dégrade
@@ -75,8 +84,8 @@ EXCLUDES = [
 a = Analysis(
     ["app.py"],
     pathex=[],
-    binaries=_np_binaries + _p2d_binaries + _xl_binaries,
-    datas=FONT_DATAS + _np_datas + _p2d_datas + _xl_datas,
+    binaries=_np_binaries + _p2d_binaries + _xl_binaries + _in_binaries + _ort_binaries,
+    datas=FONT_DATAS + _np_datas + _p2d_datas + _xl_datas + _in_datas + _ort_datas,
     # binaries : extensions C de numpy/pdf2docx, indispensables au runtime figé
     hiddenimports=[
         "colibri_converter.engine", "colibri_converter.gui",
@@ -85,6 +94,7 @@ a = Analysis(
         "colibri_converter.render", "colibri_converter.render.ooxml_parser",
         "colibri_converter.render.pdf_writer", "colibri_converter.render.xlsx_writer",
         "colibri_converter.render.html_writer", "colibri_converter.render.office_html",
+        "colibri_converter.render.indra_ocr",
         "colibri_converter.render.worker",
         "colibri_converter.render.font_resolver", "colibri_converter.render.image_extractor",
         "colibri_converter.render.isolation", "colibri_converter.render.model",
@@ -94,7 +104,7 @@ a = Analysis(
         "reportlab.platypus", "PIL", "PIL.Image",
         "multiprocessing.spawn",  # les workers isolés utilisent le mode spawn
         "openpyxl", "et_xmlfile",
-    ] + _np_hidden + _p2d_hidden + _xl_hidden,
+    ] + _np_hidden + _p2d_hidden + _xl_hidden + _in_hidden + _ort_hidden,
     hookspath=[],
     runtime_hooks=[],
     excludes=EXCLUDES,
