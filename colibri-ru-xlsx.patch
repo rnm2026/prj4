@@ -3735,7 +3735,7 @@ index 0000000..39bee21
 +    wb.save(str(dst_xlsx))
 diff --git a/colibri_converter/render/indra_ocr.py b/colibri_converter/render/indra_ocr.py
 new file mode 100644
-index 0000000..3266c22
+index 0000000..4abe4fc
 --- /dev/null
 +++ b/colibri_converter/render/indra_ocr.py
 @@ -0,0 +1,2759 @@
@@ -4266,7 +4266,7 @@ index 0000000..3266c22
 +        if page.height <= 0:
 +            page.height = float(ih)
 +
-+        rgb = arr[:, :, :3].astype(np.int16)
++        rgb = arr[:, :, :3].astype(np.int32)
 +        mx = rgb.max(axis=2)
 +        mn = rgb.min(axis=2)
 +        sat = mx - mn

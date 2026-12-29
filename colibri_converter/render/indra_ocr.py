@@ -525,7 +525,7 @@ def detect_extra_pictures(
         if page.height <= 0:
             page.height = float(ih)
 
-        rgb = arr[:, :, :3].astype(np.int16)
+        rgb = arr[:, :, :3].astype(np.int32)
         mx = rgb.max(axis=2)
         mn = rgb.min(axis=2)
         sat = mx - mn
