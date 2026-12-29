@@ -26,6 +26,7 @@ dependencies = [
     "reportlab==5.0.1",
     "pillow>=10",
     "openpyxl==3.1.5",
+    "indra-ocr",
     "numpy==1.26.4",   # requis par pdf2docx ; 1.26.x = série éprouvée avec PyInstaller
 ]
 

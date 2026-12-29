@@ -99,7 +99,17 @@ class OcrPage:
 
 def is_available() -> bool:
     """Возвращает True, если пакет ``indra_ocr`` (``indra-ocr``) установлен."""
-    return importlib.util.find_spec("indra_ocr") is not None
+    try:
+        if importlib.util.find_spec("indra_ocr") is not None:
+            return True
+    except (ImportError, ValueError):
+        pass
+    try:
+        import indra_ocr  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
 
 
 def _dir_has_onnx(path: Path) -> bool:

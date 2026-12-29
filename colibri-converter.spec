@@ -16,7 +16,7 @@ import glob
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs, collect_submodules
 
 block_cipher = None
 
@@ -31,14 +31,17 @@ _np_datas, _np_binaries, _np_hidden = collect_all("numpy")
 _p2d_datas, _p2d_binaries, _p2d_hidden = collect_all("pdf2docx")
 _xl_datas, _xl_binaries, _xl_hidden = collect_all("openpyxl")
 
-# Опционально: если indra-ocr установлен в окружении сборки, автоматически
-# включаем indra_ocr + onnxruntime для портативной сборки на флешку (ONEFILE=0).
-try:
-    _in_datas, _in_binaries, _in_hidden = collect_all("indra_ocr")
-    _ort_datas, _ort_binaries, _ort_hidden = collect_all("onnxruntime")
-except Exception:
-    _in_datas, _in_binaries, _in_hidden = [], [], []
-    _ort_datas, _ort_binaries, _ort_hidden = [], [], []
+# Локальный портативный OCR Indra (ONNX Runtime на CPU):
+# собираем indra_ocr, onnxruntime (только DLL + подмодули, без мусора/тестов)
+# и pypdfium2 (pdfium.dll для рендера PDF внутри indra_ocr).
+_in_datas, _in_binaries, _in_hidden = collect_all("indra_ocr")
+_p2_datas, _p2_binaries, _p2_hidden = collect_all("pypdfium2")
+_p2r_datas, _p2r_binaries, _p2r_hidden = collect_all("pypdfium2_raw")
+_ort_binaries = collect_dynamic_libs("onnxruntime")
+_ort_hidden = [
+    m for m in collect_submodules("onnxruntime")
+    if ".tools." not in m and ".training." not in m and ".test" not in m
+]
 
 # Résolu explicitement en Python plutôt que via un motif glob confié à
 # PyInstaller : ça garantit que chaque police manquante ferait échouer le
@@ -84,8 +87,14 @@ EXCLUDES = [
 a = Analysis(
     ["app.py"],
     pathex=[],
-    binaries=_np_binaries + _p2d_binaries + _xl_binaries + _in_binaries + _ort_binaries,
-    datas=FONT_DATAS + _np_datas + _p2d_datas + _xl_datas + _in_datas + _ort_datas,
+    binaries=(
+        _np_binaries + _p2d_binaries + _xl_binaries
+        + _in_binaries + _p2_binaries + _p2r_binaries + _ort_binaries
+    ),
+    datas=(
+        FONT_DATAS + _np_datas + _p2d_datas + _xl_datas
+        + _in_datas + _p2_datas + _p2r_datas
+    ),
     # binaries : extensions C de numpy/pdf2docx, indispensables au runtime figé
     hiddenimports=[
         "colibri_converter.engine", "colibri_converter.gui",
@@ -104,7 +113,9 @@ a = Analysis(
         "reportlab.platypus", "PIL", "PIL.Image",
         "multiprocessing.spawn",  # les workers isolés utilisent le mode spawn
         "openpyxl", "et_xmlfile",
-    ] + _np_hidden + _p2d_hidden + _xl_hidden + _in_hidden + _ort_hidden,
+            "onnxruntime", "onnxruntime.capi._pybind_state",
+        "pypdfium2", "huggingface_hub",
+    ] + _np_hidden + _p2d_hidden + _xl_hidden + _in_hidden + _p2_hidden + _p2r_hidden + _ort_hidden,
     hookspath=[],
     runtime_hooks=[],
     excludes=EXCLUDES,
