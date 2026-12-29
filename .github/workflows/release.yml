@@ -11,11 +11,7 @@ permissions:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,12 +37,6 @@ jobs:
           - os: windows-latest
             artifact: colibri-converter-windows-x64
             archive: zip
-          # Ubuntu 22.04 volontairement : PyInstaller lie la glibc de la machine
-          # de build. Compiler sur une version récente casse les distributions
-          # plus anciennes. On builde toujours sur la plus vieille supportée.
-          - os: ubuntu-22.04
-            artifact: colibri-converter-linux-x64
-            archive: tar
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -56,12 +46,6 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-
-      - name: Dépendances système (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libdbus-1-3
 
       - name: Installer les dépendances
         run: |
@@ -84,39 +68,34 @@ jobs:
         run: pyinstaller --noconfirm --clean colibri-converter.spec
 
       - name: Vérifier l'artefact
-        shell: bash
+        shell: pwsh
         run: |
           # Pas de lancement de la GUI ici : le runner n'a pas de serveur
           # d'affichage, le processus resterait bloqué et gèlerait le job.
-          test -f "dist/colibri-converter" || test -f "dist/colibri-converter.exe"
+          if (-not (Test-Path "dist/colibri-converter.exe")) { exit 1 }
           python -c "import colibri_converter.engine, colibri_converter.gui; print('imports OK')"
 
       - name: Empaqueter (zip)
-        if: matrix.archive == 'zip'
         run: Compress-Archive -Path dist/colibri-converter.exe -DestinationPath ${{ matrix.artifact }}.zip
         shell: pwsh
 
-      - name: Empaqueter (tar)
-        if: matrix.archive == 'tar'
-        run: tar -czf ${{ matrix.artifact }}.tar.gz -C dist colibri-converter
-
       - name: Empreintes SHA-256
-        shell: bash
+        shell: pwsh
         run: |
-          for f in ${{ matrix.artifact }}.*; do
-            sha256sum "$f" > "$f.sha256" 2>/dev/null || shasum -a 256 "$f" > "$f.sha256"
-          done
-          cat ${{ matrix.artifact }}.*.sha256
+          Get-FileHash -Algorithm SHA256 "${{ matrix.artifact }}.zip" | ForEach-Object {
+            "$($_.Hash.ToLower())  $($_.Path | Split-Path -Leaf)"
+          } | Out-File -Encoding utf8 "${{ matrix.artifact }}.zip.sha256"
+          Get-Content "${{ matrix.artifact }}.zip.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: |
-            ${{ matrix.artifact }}.*
+            ${{ matrix.artifact }}.zip*
 
   release:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v4
@@ -134,8 +113,8 @@ jobs:
             Aucun prérequis : la conversion est faite par le moteur intégré,
             rien à installer à côté.
 
-            1. Téléchargez l'archive correspondant à votre système, puis décompressez-la
-            2. Double-cliquez sur `colibri-converter` — ou glissez directement vos fichiers sur l'icône
+            1. Téléchargez l'archive Windows, puis décompressez-la
+            2. Double-cliquez sur `colibri-converter.exe` — ou glissez directement vos fichiers sur l'icône
 
             L'exécutable est **autonome** : un seul fichier, déplaçable où vous voulez.
             Comptez 2 à 5 s au premier lancement, le temps de l'extraction interne.
