@@ -436,7 +436,7 @@ class MainWindow(QWidget):
 
         text = QVBoxLayout()
         text.setSpacing(2)
-        title = QLabel(B.APP_NAME)
+        title = QLabel("Colibri OCR")
         title.setObjectName("title")
         tagline = QLabel(B.TAGLINE)
         tagline.setObjectName("tagline")
@@ -445,7 +445,7 @@ class MainWindow(QWidget):
         header.addLayout(text)
 
         header.addStretch()
-        version = QLabel(f"v{__version__}")
+        version = QLabel("v1.0.0")
         version.setObjectName("footer")
         header.addWidget(version, alignment=Qt.AlignmentFlag.AlignBottom)
         return header

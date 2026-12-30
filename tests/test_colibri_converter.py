@@ -1669,3 +1669,81 @@ def test_indra_preview_sort_mode_routes_to_positioned_export(tmp_path, monkeypat
     vals = [c.value for r in wb.active.iter_rows() for c in r if c.value is not None]
     assert "Левый адрес" in vals and "Правый адрес" in vals
     assert seen_modes == [("preview", True), ("preview", True)]
+
+
+def test_gui_header_displays_colibri_ocr_v1():
+    from pathlib import Path
+
+    from colibri_converter import __version__, branding
+
+    assert branding.APP_NAME == "Colibri Converter"
+    assert __version__ == "0.4.1"
+    gui_src = (
+        Path(__file__).resolve().parents[1] / "colibri_converter" / "gui.py"
+    ).read_text(encoding="utf-8")
+    assert 'QLabel("Colibri OCR")' in gui_src
+    assert 'QLabel("v1.0.0")' in gui_src
+
+
+def test_indra_expand_table_bboxes_snaps_clipped_and_promotes_missed_grid(tmp_path):
+    pytest.importorskip("cv2")
+    pil_image = pytest.importorskip("PIL.Image")
+    pil_draw = pytest.importorskip("PIL.ImageDraw")
+    from colibri_converter.render.indra_ocr import (
+        OcrBlock,
+        OcrPage,
+        expand_table_bboxes_to_grid,
+    )
+
+    img = pil_image.new("RGB", (1200, 900), (255, 255, 255))
+    draw = pil_draw.Draw(img)
+
+    # Малая пропущенная таблица 3 строки x 1 столбец (как ИИН/БИН)
+    for y in (80, 120, 160, 200):
+        draw.line([(850, y), (1100, y)], fill=(0, 0, 0), width=3)
+    draw.line([(850, 80), (850, 200)], fill=(0, 0, 0), width=3)
+    draw.line([(1100, 80), (1100, 200)], fill=(0, 0, 0), width=3)
+
+    # Основная таблица с обрезанным правым столбцом и левой границей
+    for y in (320, 390, 520, 590):
+        draw.line([(60, y), (1140, y)], fill=(0, 0, 0), width=3)
+    for x in (60, 220, 620, 920, 1140):
+        draw.line([(x, 320), (x, 590)], fill=(0, 0, 0), width=3)
+
+    src = tmp_path / "tables.png"
+    img.save(src)
+
+    page = OcrPage(
+        index=0,
+        width=1200.0,
+        height=900.0,
+        blocks=[
+            OcrBlock("Text", (855, 85, 1060, 195), "ИИН/БИН\n231140024109", reading_order=0),
+            OcrBlock(
+                "Table",
+                (76, 330, 1085, 580),
+                "<table><tr><td>Услуга</td></tr></table>",
+                reading_order=1,
+            ),
+            OcrBlock("Text", (80, 660, 620, 720), "Обычный текст под таблицей", reading_order=2),
+        ],
+    )
+
+    changed = expand_table_bboxes_to_grid(src, [page])
+    assert changed >= 2
+
+    promoted = [b for b in page.blocks if b.label == "Table" and "ИИН/БИН" in b.content]
+    assert len(promoted) == 1
+    assert promoted[0].modified is True
+    assert promoted[0].bbox[0] < 850.0 and promoted[0].bbox[2] > 1100.0
+    assert promoted[0].bbox[1] < 80.0 and promoted[0].bbox[3] > 200.0
+
+    main_tbl = [b for b in page.blocks if b.label == "Table" and "<table>" in b.content]
+    assert len(main_tbl) == 1
+    assert main_tbl[0].modified is True
+    assert main_tbl[0].bbox[0] < 60.0 and main_tbl[0].bbox[2] > 1140.0
+    assert main_tbl[0].bbox[1] < 320.0 and main_tbl[0].bbox[3] > 590.0
+
+    bottom_txt = [b for b in page.blocks if b.label == "Text" and "Обычный текст" in b.content]
+    assert len(bottom_txt) == 1
+    assert bottom_txt[0].modified is False

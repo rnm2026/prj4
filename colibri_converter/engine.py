@@ -967,6 +967,14 @@ def _run_indra_to_docx(
             )
         except indra_ocr.IndraUnavailableError as exc:
             raise ConversionError(str(exc)) from None
+        ocr_pages = [
+            indra_ocr.apply_manual_regions(
+                source, p, p.blocks, threads=ocr_threads, model_dir=ocr_model_dir
+            )
+            if any(b.modified for b in p.blocks)
+            else p
+            for p in ocr_pages
+        ]
         output.parent.mkdir(parents=True, exist_ok=True)
         indra_ocr.pages_to_docx_positioned(ocr_pages, output)
         n_pics = sum(
@@ -1035,6 +1043,14 @@ def _run_indra_to_xlsx(
             )
         except indra_ocr.IndraUnavailableError as exc:
             raise ConversionError(str(exc)) from None
+        ocr_pages = [
+            indra_ocr.apply_manual_regions(
+                source, p, p.blocks, threads=ocr_threads, model_dir=ocr_model_dir
+            )
+            if any(b.modified for b in p.blocks)
+            else p
+            for p in ocr_pages
+        ]
         output.parent.mkdir(parents=True, exist_ok=True)
         indra_ocr.pages_to_xlsx_positioned(
             ocr_pages, output, sheet_title=source.stem or "Документ"

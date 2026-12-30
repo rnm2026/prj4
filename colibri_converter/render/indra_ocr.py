@@ -43,6 +43,8 @@ DEFAULT_OCR_DPI = 200
 _CROP_OCR_PAD_PX = 28
 _TABLE_CROP_EXPAND_PX = 20
 _TABLE_CROP_PAD_PX = 40
+_TABLE_AUTO_MARGIN_X = 16
+_TABLE_AUTO_MARGIN_Y = 12
 DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
 DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 IMG_TOKEN_PREFIX = "[[COLIBRI_IMG_"
@@ -581,6 +583,231 @@ def _boxes_from_mask_numpy(
                 continue
             out.append((bx0, by0, bx1, by1))
     return out
+
+
+def _detect_table_grid_boxes(gray_arr: Any) -> list[tuple[int, int, int, int, int, int]]:
+    """Находит замкнутые табличные сетки ``(x0, y0, x1, y1, n_h, n_v)`` по линиям (OpenCV)."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return []
+
+    ih, iw = gray_arr.shape[:2]
+    if ih < 80 or iw < 80:
+        return []
+
+    bin_inv = cv2.adaptiveThreshold(
+        gray_arr, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
+    )
+    h_len = max(35, iw // 28)
+    v_len = max(30, ih // 45)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
+    h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kernel)
+    v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, v_kernel)
+
+    merged = cv2.bitwise_or(h_lines, v_lines)
+    dil_k = max(5, min(11, iw // 220))
+    merged = cv2.dilate(merged, cv2.getStructuringElement(cv2.MORPH_RECT, (dil_k, dil_k)))
+
+    num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+        merged, connectivity=8
+    )
+    boxes: list[tuple[int, int, int, int, int, int]] = []
+    for lbl in range(1, num_labels):
+        gx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        gy = int(stats[lbl, cv2.CC_STAT_TOP])
+        gw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        gh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if gw < 70 or gh < 40:
+            continue
+        # Игнорируем возможную чёрную рамку по периметру всего скана
+        if gw > iw * 0.94 and gh > ih * 0.94:
+            continue
+        gx1 = min(iw, gx + gw)
+        gy1 = min(ih, gy + gh)
+        comp_h = h_lines[gy:gy1, gx:gx1]
+        comp_v = v_lines[gy:gy1, gx:gx1]
+        h_proj = (comp_h > 0).sum(axis=1)
+        v_proj = (comp_v > 0).sum(axis=0)
+        raw_ys = np.nonzero(h_proj >= max(24, int(gw * 0.42)))[0].tolist()
+        raw_xs = np.nonzero(v_proj >= max(20, int(gh * 0.42)))[0].tolist()
+        h_ys = _cluster_positions([int(y) for y in raw_ys], tol=max(6, gh // 40))
+        v_xs = _cluster_positions([int(x) for x in raw_xs], tol=max(6, gw // 40))
+        if len(h_ys) < 2 or len(v_xs) < 2:
+            continue
+        boxes.append((gx, gy, gx1, gy1, len(h_ys), len(v_xs)))
+    return boxes
+
+
+def _pad_and_clamp_bbox(
+    bbox: tuple[float, float, float, float],
+    page_w: float,
+    page_h: float,
+    *,
+    mx: float,
+    my: float,
+) -> tuple[float, float, float, float]:
+    return (
+        round(max(0.0, bbox[0] - mx), 2),
+        round(max(0.0, bbox[1] - my), 2),
+        round(min(page_w, bbox[2] + mx), 2),
+        round(min(page_h, bbox[3] + my), 2),
+    )
+
+
+def expand_table_bboxes_to_grid(
+    source: Path,
+    pages: list[OcrPage],
+    *,
+    dpi: int = DEFAULT_OCR_DPI,
+) -> int:
+    """Расширяет рамки таблиц до полной сетки линий с запасом и находит пропущенные таблицы.
+
+    Возвращает количество расширенных или вновь выделенных блоков ``Table``.
+    """
+    src = Path(source)
+    changed_count = 0
+
+    for page in pages:
+        try:
+            rgb = render_page_image(src, page.index, dpi=dpi)
+        except Exception as exc:
+            log.debug(
+                "Не удалось отрендерить страницу %d для уточнения таблиц: %s",
+                page.index,
+                exc,
+            )
+            continue
+
+        iw, ih = rgb.size
+        if iw < 80 or ih < 80:
+            continue
+        if page.width <= 0:
+            page.width = float(iw)
+        if page.height <= 0:
+            page.height = float(ih)
+
+        sx = iw / max(1.0, page.width)
+        sy = ih / max(1.0, page.height)
+        inv_x = page.width / float(iw)
+        inv_y = page.height / float(ih)
+        mx_page = max(_TABLE_AUTO_MARGIN_X * inv_x, page.width * 0.008)
+        my_page = max(_TABLE_AUTO_MARGIN_Y * inv_y, page.height * 0.005)
+
+        grids: list[tuple[int, int, int, int, int, int]] = []
+        try:
+            import numpy as np
+
+            gray_arr = np.asarray(rgb.convert("L"), dtype=np.uint8)
+            grids = _detect_table_grid_boxes(gray_arr)
+        except Exception as exc:
+            log.debug("Не удалось выполнить поиск сеток таблиц на стр. %d: %s", page.index, exc)
+
+        grid_page_boxes: list[tuple[tuple[float, float, float, float], int, int]] = [
+            (
+                (gx0 * inv_x, gy0 * inv_y, gx1 * inv_x, gy1 * inv_y),
+                n_h,
+                n_v,
+            )
+            for gx0, gy0, gx1, gy1, n_h, n_v in grids
+        ]
+
+        # 1. Привязываем и расширяем уже найденные блоки Table к полной внешней сетке
+        covered_grids: set[int] = set()
+        for blk in page.blocks:
+            if canonical_block_type(blk.label) != "Table":
+                continue
+            orig = blk.bbox
+            target = orig
+            blk_area = max(1.0, (orig[2] - orig[0]) * (orig[3] - orig[1]))
+            snapped = False
+            for gi, (gbox, _nh, _nv) in enumerate(grid_page_boxes):
+                inter = _rect_intersection_area(orig, gbox)
+                g_area = max(1.0, (gbox[2] - gbox[0]) * (gbox[3] - gbox[1]))
+                if inter >= 0.25 * min(blk_area, g_area):
+                    target = (
+                        min(target[0], gbox[0]),
+                        min(target[1], gbox[1]),
+                        max(target[2], gbox[2]),
+                        max(target[3], gbox[3]),
+                    )
+                    covered_grids.add(gi)
+                    snapped = True
+
+            padded = _pad_and_clamp_bbox(target, page.width, page.height, mx=mx_page, my=my_page)
+            grew_px = max(
+                (orig[0] - padded[0]) * sx,
+                (orig[1] - padded[1]) * sy,
+                (padded[2] - orig[2]) * sx,
+                (padded[3] - orig[3]) * sy,
+            )
+            blk.bbox = padded
+            if snapped and grew_px > 6.0:
+                blk.modified = True
+                changed_count += 1
+            elif grew_px > 10.0:
+                changed_count += 1
+
+        # 2. Повышаем пропущенные таблицы в рамке (например, ИИН/БИН), ошибочно попавшие в Text
+        pic_boxes = [b.bbox for b in page.blocks if canonical_block_type(b.label) == "Picture"]
+        absorbed_indices: set[int] = set()
+        promoted_blocks: list[OcrBlock] = []
+        for gi, (gbox, n_h, n_v) in enumerate(grid_page_boxes):
+            if gi in covered_grids:
+                continue
+            # Нужны хотя бы 2 строки или 2 столбца (отсекаем одиночные декоративные рамки)
+            if n_h < 3 and n_v < 3:
+                continue
+            gw_px = (gbox[2] - gbox[0]) * sx
+            gh_px = (gbox[3] - gbox[1]) * sy
+            if gw_px < 100.0 or gh_px < 50.0:
+                continue
+            g_area = max(1.0, (gbox[2] - gbox[0]) * (gbox[3] - gbox[1]))
+            if any(_rect_intersection_area(gbox, pb) > g_area * 0.25 for pb in pic_boxes):
+                continue
+
+            exp_g = _pad_and_clamp_bbox(gbox, page.width, page.height, mx=mx_page, my=my_page)
+            inside_text_idx: list[int] = []
+            for bi, blk in enumerate(page.blocks):
+                if bi in absorbed_indices or canonical_block_type(blk.label) != "Text":
+                    continue
+                b_area = max(1.0, (blk.bbox[2] - blk.bbox[0]) * (blk.bbox[3] - blk.bbox[1]))
+                if _rect_intersection_area(blk.bbox, exp_g) >= b_area * 0.50:
+                    inside_text_idx.append(bi)
+
+            if not inside_text_idx:
+                continue
+            absorbed_indices.update(inside_text_idx)
+            first_ro = min(page.blocks[bi].reading_order for bi in inside_text_idx)
+            merged_txt = "\n".join(
+                page.blocks[bi].content.strip()
+                for bi in inside_text_idx
+                if (page.blocks[bi].content or "").strip()
+            )
+            promoted_blocks.append(
+                OcrBlock(
+                    label="Table",
+                    bbox=exp_g,
+                    content=merged_txt,
+                    confidence=0.90,
+                    reading_order=first_ro,
+                    image_bytes=None,
+                    modified=True,
+                )
+            )
+            changed_count += 1
+
+        if absorbed_indices or promoted_blocks:
+            remaining = [b for bi, b in enumerate(page.blocks) if bi not in absorbed_indices]
+            remaining.extend(promoted_blocks)
+            remaining.sort(key=lambda b: (b.reading_order, b.bbox[1], b.bbox[0]))
+            for pos, blk in enumerate(remaining):
+                blk.reading_order = pos
+            page.blocks = remaining
+
+    return changed_count
 
 
 def detect_extra_pictures(
@@ -2459,11 +2686,13 @@ def run_indra_ocr(
 
     ocr_fn = runner if runner is not None else _default_indra_runner
     raw_pages = ocr_fn(src, threads=threads, model_dir=model_dir, pages=pages)
+    chosen_sort = (sort_mode or "auto").strip().lower()
+    if chosen_sort != "indra":
+        expand_table_bboxes_to_grid(src, raw_pages)
     if include_pictures:
         detect_extra_pictures(src, raw_pages)
         populate_picture_crops(src, raw_pages)
 
-    chosen_sort = (sort_mode or "auto").strip().lower()
     if chosen_sort == "indra":
         return raw_pages
 
@@ -2505,6 +2734,19 @@ def ocr_to_export(
         include_pictures=True,
         runner=runner,
     )
+    ocr_pages = [
+        apply_manual_regions(
+            src,
+            page,
+            page.blocks,
+            threads=threads,
+            model_dir=model_dir,
+            runner=runner,
+        )
+        if any(b.modified for b in page.blocks)
+        else page
+        for page in ocr_pages
+    ]
     html_text, images_map = build_export_bundle(
         ocr_pages,
         title=title or src.stem,
