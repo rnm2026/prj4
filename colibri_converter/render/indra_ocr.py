@@ -41,10 +41,10 @@ LAYOUT_MODES: tuple[str, ...] = ("positioned", "flow")
 BLOCK_TYPES: tuple[str, ...] = ("Text", "Table", "Picture")
 DEFAULT_OCR_DPI = 200
 _CROP_OCR_PAD_PX = 28
-_TABLE_CROP_EXPAND_PX = 4
+_TABLE_CROP_EXPAND_PX = 2
 _TABLE_CROP_PAD_PX = 40
-_TABLE_AUTO_MARGIN_X = 5
-_TABLE_AUTO_MARGIN_Y = 4
+_TABLE_AUTO_MARGIN_X = 2
+_TABLE_AUTO_MARGIN_Y = 2
 DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
 DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 IMG_TOKEN_PREFIX = "[[COLIBRI_IMG_"
@@ -693,8 +693,8 @@ def expand_table_bboxes_to_grid(
         sy = ih / max(1.0, page.height)
         inv_x = page.width / float(iw)
         inv_y = page.height / float(ih)
-        mx_page = max(_TABLE_AUTO_MARGIN_X * inv_x, page.width * 0.0025)
-        my_page = max(_TABLE_AUTO_MARGIN_Y * inv_y, page.height * 0.0020)
+        mx_page = max(_TABLE_AUTO_MARGIN_X * inv_x, page.width * 0.0010)
+        my_page = max(_TABLE_AUTO_MARGIN_Y * inv_y, page.height * 0.0010)
 
         grids: list[tuple[int, int, int, int, int, int]] = []
         try:
@@ -815,6 +815,47 @@ def expand_table_bboxes_to_grid(
     return changed_count
 
 
+def _picture_overlaps_table(
+    pic_bbox: tuple[float, float, float, float],
+    table_boxes: list[tuple[float, float, float, float]],
+) -> bool:
+    """Возвращает True, если картинка лежит поверх таблицы (заливка шапки/ячеек)."""
+    if not table_boxes:
+        return False
+    px0, py0, px1, py1 = pic_bbox
+    p_area = max(1.0, (px1 - px0) * (py1 - py0))
+    pcx = (px0 + px1) * 0.5
+    pcy = (py0 + py1) * 0.5
+    for tb in table_boxes:
+        if tb[0] <= pcx <= tb[2] and tb[1] <= pcy <= tb[3]:
+            return True
+        if _rect_intersection_area(pic_bbox, tb) >= p_area * 0.30:
+            return True
+    return False
+
+
+def remove_pictures_overlapping_tables(pages: Iterable[OcrPage]) -> int:
+    """Удаляет блоки Picture, попавшие внутрь Table (таблицы идут без картинок-заливок)."""
+    removed = 0
+    for page in pages:
+        table_boxes = [b.bbox for b in page.blocks if canonical_block_type(b.label) == "Table"]
+        if not table_boxes:
+            continue
+        kept: list[OcrBlock] = []
+        for blk in page.blocks:
+            if canonical_block_type(blk.label) == "Picture" and _picture_overlaps_table(
+                blk.bbox, table_boxes
+            ):
+                removed += 1
+                continue
+            kept.append(blk)
+        if len(kept) != len(page.blocks):
+            for pos, blk in enumerate(kept):
+                blk.reading_order = pos
+            page.blocks = kept
+    return removed
+
+
 def detect_extra_pictures(
     source: Path,
     pages: list[OcrPage],
@@ -874,6 +915,7 @@ def detect_extra_pictures(
 
         sx = iw / max(1.0, page.width)
         sy = ih / max(1.0, page.height)
+        table_boxes_page: list[tuple[float, float, float, float]] = []
         for blk in page.blocks:
             btype = canonical_block_type(blk.label)
             if btype in ("Text", "Table"):
@@ -882,6 +924,10 @@ def detect_extra_pictures(
                 x1 = min(iw, int(blk.bbox[2] * sx) + 4)
                 y1 = min(ih, int(blk.bbox[3] * sy) + 4)
                 dark_mask[y0:y1, x0:x1] = 0
+                if btype == "Table":
+                    # Заливка шапки/ячеек таблицы не должна определяться как картинка
+                    color_mask[y0:y1, x0:x1] = 0
+                    table_boxes_page.append(blk.bbox)
 
         min_dim = max(38, int(min(iw, ih) * 0.032))
         max_area = float(iw * ih) * 0.72
@@ -928,6 +974,8 @@ def detect_extra_pictures(
                 round(px1 * inv_x, 2),
                 round(py1 * inv_y, 2),
             )
+            if _picture_overlaps_table(page_bbox, table_boxes_page):
+                continue
             if any(_bbox_iou(page_bbox, ep) > 0.30 for ep in existing_pics):
                 continue
             crop_png = crop_block_png(img, page_bbox, page.width, page.height)
@@ -2271,16 +2319,16 @@ def _detect_table_header_cell_boxes(table_png: bytes) -> list[tuple[int, int, in
         arr, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
     )
     h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, iw // 4), 1))
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(40, ih // 4)))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(32, ih // 5)))
     h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kernel)
     v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, v_kernel)
 
     h_proj = (h_lines > 0).sum(axis=1)
     v_proj = (v_lines > 0).sum(axis=0)
-    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(30, int(iw * 0.70))]
-    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(24, int(ih * 0.65))]
+    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(24, int(iw * 0.60))]
+    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(20, int(ih * 0.55))]
     y_spans = _cluster_spans(raw_ys, tol=max(6, min(14, ih // 50)))
-    x_spans = _cluster_spans(raw_xs, tol=max(6, min(14, iw // 50)))
+    x_spans = _cluster_spans(raw_xs, tol=max(5, min(12, iw // 80)))
     # Минимум 3 горизонтальных линии (верх, низ шапки, низ тела) и 3 колонки
     if len(y_spans) < 3 or len(x_spans) < 4:
         return []
@@ -2293,12 +2341,13 @@ def _detect_table_header_cell_boxes(table_png: bytes) -> list[tuple[int, int, in
     if y1 - y0 < 10:
         return []
 
-    # Проверяем, что все внутренние вертикальные линии реально проходят через шапку
+    # Проверяем, что все внутренние вертикальные линии сплошь проходят через шапку
+    # (порог 0.72 защищает настоящие 2-строчные объединённые заголовки colspan)
     for xs_lo, xs_hi in x_spans[1:-1]:
         cx0 = max(0, xs_lo - 2)
         cx1 = min(iw, xs_hi + 3)
         band = v_lines[y0:y1, cx0:cx1]
-        if band.size == 0 or float((band.max(axis=1) > 0).mean()) < 0.55:
+        if band.size == 0 or float((band.max(axis=1) > 0).mean()) < 0.72:
             return []
 
     boxes: list[tuple[int, int, int, int]] = []
@@ -2458,7 +2507,9 @@ def _repair_merged_header_row(
         return table_html
 
     new_non_empty = sum(1 for t in cell_texts if t)
-    if new_non_empty < max(prev_non_empty, len(cell_boxes) - 1):
+    # В широких таблицах крайние ячейки шапки бывают пустыми, поэтому не требуем
+    # заполнения len(cell_boxes) - 1: достаточно сохранить/улучшить число заголовков.
+    if new_non_empty < max(1, prev_non_empty):
         return table_html
 
     new_tr = "<tr>" + "".join(
@@ -2930,8 +2981,10 @@ def run_indra_ocr(
     chosen_sort = (sort_mode or "auto").strip().lower()
     if chosen_sort != "indra":
         expand_table_bboxes_to_grid(src, raw_pages)
+    remove_pictures_overlapping_tables(raw_pages)
     if include_pictures:
         detect_extra_pictures(src, raw_pages)
+        remove_pictures_overlapping_tables(raw_pages)
         populate_picture_crops(src, raw_pages)
 
     if chosen_sort == "indra":
@@ -3292,6 +3345,77 @@ def _append_floating_picture(
     anchor_para._p.append(r_el)
 
 
+def _compute_proportional_col_widths(
+    placements: list[tuple[int, int, int, int, dict[str, Any]]],
+    max_cols: int,
+    w_tw: int,
+) -> list[int]:
+    """Подбирает ширину колонок пропорционально объёму текста, а не поровну."""
+    import math
+
+    if max_cols <= 1:
+        return [w_tw]
+
+    scores = [1.0] * max_cols
+    for _r_idx, c_idx, _rs, cs, cell_data in placements:
+        if cs != 1:
+            continue
+        txt = "".join(r[0] for r in cell_data["runs"]).strip()
+        if not txt:
+            continue
+        n_chars = len(txt)
+        longest_word = max((len(w) for w in txt.split()), default=1)
+        w_score = max(math.sqrt(max(1.0, float(n_chars))) * 1.4, min(14.0, longest_word * 0.85))
+        if w_score > scores[c_idx]:
+            scores[c_idx] = w_score
+
+    min_col = max(180, min(w_tw // max_cols, int(w_tw * 0.045)))
+    total_score = sum(scores) or float(max_cols)
+    widths = [max(min_col, int(round(w_tw * s / total_score))) for s in scores]
+
+    # Масштабируем так, чтобы сумма ширин точно равнялась w_tw
+    diff = w_tw - sum(widths)
+    if diff != 0:
+        order = sorted(range(max_cols), key=lambda i: widths[i], reverse=True)
+        for i in order:
+            if diff == 0:
+                break
+            if diff < 0:
+                take = min(-diff, max(0, widths[i] - min_col))
+                widths[i] -= take
+                diff += take
+            else:
+                widths[i] += diff
+                diff = 0
+    return widths
+
+
+def _estimate_table_height_pt(
+    placements: list[tuple[int, int, int, int, dict[str, Any]]],
+    n_rows: int,
+    col_widths_pt: list[float],
+    font_pt: float,
+) -> float:
+    """Оценивает высоту таблицы Word в пунктах при заданных ширинах колонок и кегле."""
+    row_lines = [1] * n_rows
+    char_w = max(2.6, font_pt * 0.48)
+    for r_idx, c_idx, rs, _cs, cell_data in placements:
+        if rs != 1:
+            continue
+        col_w = max(12.0, col_widths_pt[c_idx] - 4.5)
+        chars_per_line = max(3, int(col_w / char_w))
+        txt = "".join(r[0] for r in cell_data["runs"]).strip()
+        if not txt:
+            continue
+        lines = 0
+        for part in txt.splitlines():
+            p = part.strip()
+            lines += max(1, (len(p) + chars_per_line - 1) // chars_per_line) if p else 1
+        row_lines[r_idx] = max(row_lines[r_idx], lines)
+    line_h = font_pt * 1.18
+    return sum(max(11.0, n * line_h + 2.5) for n in row_lines)
+
+
 def _add_positioned_docx_table(
     doc: Any,
     html_fragment: str,
@@ -3299,8 +3423,12 @@ def _add_positioned_docx_table(
     x_pt: float,
     y_pt: float,
     w_pt: float,
-) -> None:
-    """Добавляет реальную таблицу Word, закреплённую по координатам страницы."""
+    h_pt: float = 0.0,
+) -> float:
+    """Добавляет реальную таблицу Word, закреплённую по координатам страницы.
+
+    Возвращает оценочную фактическую высоту таблицы в пунктах.
+    """
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Pt
@@ -3312,11 +3440,11 @@ def _add_positioned_docx_table(
 
     tbl_payload = next((pl for k, pl in parser.blocks if k == "table"), None)
     if tbl_payload is None:
-        return
+        return h_pt
     rows_data: list[list[dict[str, Any]]] = tbl_payload["rows"]
     n_rows = len(rows_data)
     if not n_rows:
-        return
+        return h_pt
 
     occupied: dict[tuple[int, int], tuple[int, int]] = {}
     placements: list[tuple[int, int, int, int, dict[str, Any]]] = []
@@ -3345,12 +3473,13 @@ def _add_positioned_docx_table(
     w_tw = max(400, int(round(w_pt * _TWIPS_PER_PT)))
     x_tw = max(0, int(round(x_pt * _TWIPS_PER_PT)))
     y_tw = max(0, int(round(y_pt * _TWIPS_PER_PT)))
-    col_tw = max(180, w_tw // max_cols)
+    col_widths_tw = _compute_proportional_col_widths(placements, max_cols, w_tw)
+    col_widths_pt = [cw / float(_TWIPS_PER_PT) for cw in col_widths_tw]
 
     tbl_pr = tbl._tbl.tblPr
     # Строгий порядок элементов ECMA-376 CT_TblPrBase:
-    # tblStyle -> tblpPr -> tblOverlap -> tblW -> tblLayout -> tblLook
-    for tag in ("w:tblpPr", "w:tblOverlap", "w:tblLayout"):
+    # tblStyle -> tblpPr -> tblOverlap -> tblW -> tblLayout -> tblCellMar -> tblLook
+    for tag in ("w:tblpPr", "w:tblOverlap", "w:tblLayout", "w:tblCellMar"):
         existing = tbl_pr.find(qn(tag))
         if existing is not None:
             tbl_pr.remove(existing)
@@ -3387,12 +3516,30 @@ def _add_positioned_docx_table(
     tbl_w_idx = list(tbl_pr).index(tbl_w)
     tbl_pr.insert(tbl_w_idx + 1, tbl_layout)
 
+    # Компактные поля ячеек, чтобы таблица не разъезжалась по высоте вниз страницы
+    tbl_mar = OxmlElement("w:tblCellMar")
+    for side, val in (("top", "18"), ("left", "40"), ("bottom", "18"), ("right", "40")):
+        node = OxmlElement(f"w:{side}")
+        node.set(qn("w:w"), val)
+        node.set(qn("w:type"), "dxa")
+        tbl_mar.append(node)
+    tbl_pr.insert(tbl_w_idx + 2, tbl_mar)
+
     tbl_grid = tbl._tbl.find(qn("w:tblGrid"))
     if tbl_grid is not None:
-        for grid_col in list(tbl_grid):
-            grid_col.set(qn("w:w"), str(col_tw))
+        for grid_col, cw_tw in zip(list(tbl_grid), col_widths_tw, strict=False):
+            grid_col.set(qn("w:w"), str(cw_tw))
 
-    font_size = 8.5 if max_cols >= 5 else 9.0
+    # Подбираем читаемый кегль так, чтобы таблица поместилась в исходную высоту h_pt
+    max_font = 8.5 if max_cols >= 5 else 9.0
+    min_font = 6.0 if max_cols >= 5 else 6.5
+    font_size = max_font
+    est_h = _estimate_table_height_pt(placements, n_rows, col_widths_pt, font_size)
+    if h_pt > 20.0:
+        while font_size > min_font and est_h > h_pt * 1.03:
+            font_size = round(font_size - 0.5, 1)
+            est_h = _estimate_table_height_pt(placements, n_rows, col_widths_pt, font_size)
+
     for r_idx, c_idx, rs, cs, cell_data in placements:
         top_left = tbl.cell(r_idx, c_idx)
         cell = top_left.merge(tbl.cell(r_idx + rs - 1, c_idx + cs - 1)) if (
@@ -3403,12 +3550,14 @@ def _add_positioned_docx_table(
         if tc_w is None:
             tc_w = OxmlElement("w:tcW")
             tc_pr.append(tc_w)
-        tc_w.set(qn("w:w"), str(col_tw * cs))
+        span_tw = sum(col_widths_tw[c_idx : c_idx + cs])
+        tc_w.set(qn("w:w"), str(span_tw))
         tc_w.set(qn("w:type"), "dxa")
 
         para = cell.paragraphs[0]
-        para.paragraph_format.space_before = Pt(1)
-        para.paragraph_format.space_after = Pt(1)
+        para.paragraph_format.space_before = Pt(0)
+        para.paragraph_format.space_after = Pt(0)
+        para.paragraph_format.line_spacing = 1.0
         for text_val, is_bold, is_italic, is_under in cell_data["runs"]:
             r = para.add_run(text_val)
             r.font.size = Pt(font_size)
@@ -3419,6 +3568,7 @@ def _add_positioned_docx_table(
             if is_under:
                 r.underline = True
             _set_run_font(r, "Calibri")
+    return est_h
 
 
 def pages_to_docx_positioned(
@@ -3494,24 +3644,66 @@ def pages_to_docx_positioned(
             )
             img_counter += 1
 
-        for z_off, blk in enumerate(page.blocks):
-            btype = canonical_block_type(blk.label)
-            if btype == "Picture":
+        # Сначала размещаем таблицы и фиксируем их реальные границы, чтобы текст
+        # никогда не наезжал поверх таблицы, а блоки под ней не перекрывались.
+        placed_tables: list[tuple[float, float, float, float, float]] = []
+        for blk in page.blocks:
+            if canonical_block_type(blk.label) != "Table":
+                continue
+            tbl_html = block_content_to_html(blk.content)
+            if "<table" not in tbl_html.lower():
                 continue
             x_pt = max(0.0, min(doc_w_pt - 24.0, blk.bbox[0] * sx))
             y_pt = max(0.0, min(doc_h_pt - 18.0, blk.bbox[1] * sy))
             w_pt = max(24.0, min(doc_w_pt - x_pt, (blk.bbox[2] - blk.bbox[0]) * sx))
             h_pt = max(12.0, min(doc_h_pt - y_pt, (blk.bbox[3] - blk.bbox[1]) * sy))
-            if btype == "Table":
-                tbl_html = block_content_to_html(blk.content)
-                if "<table" in tbl_html.lower():
-                    _add_positioned_docx_table(
-                        doc, tbl_html, x_pt=x_pt, y_pt=y_pt, w_pt=w_pt
-                    )
-                    sep = doc.add_paragraph()
-                    sep.paragraph_format.space_before = Pt(0)
-                    sep.paragraph_format.space_after = Pt(0)
+            est_h = _add_positioned_docx_table(
+                doc, tbl_html, x_pt=x_pt, y_pt=y_pt, w_pt=w_pt, h_pt=h_pt
+            )
+            sep = doc.add_paragraph()
+            sep.paragraph_format.space_before = Pt(0)
+            sep.paragraph_format.space_after = Pt(0)
+            sep.paragraph_format.line_spacing = Pt(1)
+            actual_y1 = min(doc_h_pt - 8.0, max(y_pt + h_pt, y_pt + est_h))
+            placed_tables.append((x_pt, y_pt, x_pt + w_pt, y_pt + h_pt, actual_y1))
+
+        # Накопленный сдвиг вниз для блоков ниже таблицы, если она стала чуть выше оригинала
+        y_shift = 0.0
+        for z_off, blk in enumerate(page.blocks):
+            btype = canonical_block_type(blk.label)
+            if btype == "Picture":
+                continue
+            if btype == "Table" and "<table" in block_content_to_html(blk.content).lower():
+                continue
+            x_pt = max(0.0, min(doc_w_pt - 24.0, blk.bbox[0] * sx))
+            y_pt = max(0.0, min(doc_h_pt - 18.0, blk.bbox[1] * sy))
+            w_pt = max(24.0, min(doc_w_pt - x_pt, (blk.bbox[2] - blk.bbox[0]) * sx))
+            h_pt = max(12.0, min(doc_h_pt - y_pt, (blk.bbox[3] - blk.bbox[1]) * sy))
+            blk_box = (x_pt, y_pt, x_pt + w_pt, y_pt + h_pt)
+            blk_area = max(1.0, w_pt * h_pt)
+
+            # Отбрасываем случайный текстовый блок, целиком оказавшийся внутри таблицы
+            inside_tbl = False
+            nudge_y = y_pt
+            for tx0, ty0, tx1, pdf_ty1, act_ty1 in placed_tables:
+                if x_pt + w_pt <= tx0 + 2.0 or x_pt >= tx1 - 2.0:
                     continue
+                inter = _rect_intersection_area(blk_box, (tx0, ty0, tx1, pdf_ty1))
+                if inter >= blk_area * 0.45:
+                    inside_tbl = True
+                    break
+                if y_pt >= pdf_ty1 - 4.0 and act_ty1 > pdf_ty1:
+                    needed = act_ty1 - pdf_ty1 + 4.0
+                    if needed > y_shift:
+                        y_shift = needed
+                if ty0 <= y_pt < act_ty1 and y_pt >= pdf_ty1 - 6.0:
+                    nudge_y = max(nudge_y, act_ty1 + 4.0)
+            if inside_tbl:
+                continue
+            if y_shift > 0.0 and any(y_pt >= t[3] - 4.0 for t in placed_tables):
+                nudge_y = max(nudge_y, y_pt + y_shift)
+            y_pt = min(doc_h_pt - 14.0, nudge_y)
+
             lines = _block_plain_lines(blk)
             if not lines:
                 continue

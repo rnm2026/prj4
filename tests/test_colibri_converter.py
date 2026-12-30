@@ -1493,9 +1493,9 @@ def test_indra_manual_table_keeps_coords_and_expands_crop(tmp_path):
     updated = apply_manual_regions(img_path, page, [manual_tbl], runner=fake_runner)
     assert len(seen_crop_sizes) == 1
     cw, ch = seen_crop_sizes[0]
-    # Должно быть больше нарисованной области за счёт запаса (+4*2) и белых полей (+40*2)
-    assert cw == (1480 - 120) + 8 + 80
-    assert ch == (1500 - 1000) + 8 + 80
+    # Должно быть больше нарисованной области за счёт запаса (+2*2) и белых полей (+40*2)
+    assert cw == (1480 - 120) + 4 + 80
+    assert ch == (1500 - 1000) + 4 + 80
     assert updated.blocks[0].bbox == drawn_bbox
 
     out_docx = tmp_path / "manual_tbl.docx"
@@ -1905,3 +1905,60 @@ def test_repair_merged_header_row_skips_clean_header(
     out = indra_ocr._repair_merged_header_row(clean_html, b"png", ocr_fn=fail_runner)
     assert out == clean_html
     assert calls == 0
+
+
+def test_remove_pictures_overlapping_tables_keeps_stamps_below() -> None:
+    """Заливка ячеек внутри Table удаляется из картинок, печати ниже таблицы сохраняются."""
+    from colibri_converter.render.indra_ocr import (
+        OcrBlock,
+        OcrPage,
+        remove_pictures_overlapping_tables,
+    )
+
+    page = OcrPage(
+        index=0,
+        width=1000.0,
+        height=1400.0,
+        blocks=[
+            OcrBlock("Table", (50.0, 200.0, 950.0, 600.0), "<table><tr><td>A</td></tr></table>"),
+            OcrBlock("Picture", (60.0, 210.0, 940.0, 310.0), "", image_bytes=b"hdrfill"),
+            OcrBlock("Picture", (450.0, 820.0, 620.0, 980.0), "", image_bytes=b"stamp"),
+        ],
+    )
+    removed = remove_pictures_overlapping_tables([page])
+    assert removed == 1
+    pics = [b for b in page.blocks if b.label == "Picture"]
+    assert len(pics) == 1 and pics[0].image_bytes == b"stamp"
+
+
+def test_proportional_col_widths_gives_wide_text_more_space() -> None:
+    """Широкий текст в колонке получает больше ширины, чем колонка с номером."""
+    from colibri_converter.render.indra_ocr import _compute_proportional_col_widths
+
+    placements = [
+        (0, 0, 1, 1, {"runs": [("№", True, False, False)]}),
+        (
+            0,
+            1,
+            1,
+            1,
+            {
+                "runs": [
+                    (
+                        "Наименование работ (услуг) согласно технической спецификации",
+                        True,
+                        False,
+                        False,
+                    )
+                ]
+            },
+        ),
+        (0, 2, 1, 1, {"runs": [("Кол-во", True, False, False)]}),
+        (1, 0, 1, 1, {"runs": [("1", False, False, False)]}),
+        (1, 1, 1, 1, {"runs": [("Услуги доступа к сети Интернет", False, False, False)]}),
+        (1, 2, 1, 1, {"runs": [("1", False, False, False)]}),
+    ]
+    widths = _compute_proportional_col_widths(placements, 3, 10000)
+    assert sum(widths) == 10000
+    assert widths[1] > widths[0] * 2
+    assert widths[1] > widths[2] * 1.8
