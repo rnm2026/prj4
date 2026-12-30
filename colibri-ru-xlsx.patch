@@ -3890,10 +3890,10 @@ index 0000000..39bee21
 +    wb.save(str(dst_xlsx))
 diff --git a/colibri_converter/render/indra_ocr.py b/colibri_converter/render/indra_ocr.py
 new file mode 100644
-index 0000000..9902dad
+index 0000000..31c9f7a
 --- /dev/null
 +++ b/colibri_converter/render/indra_ocr.py
-@@ -0,0 +1,3786 @@
+@@ -0,0 +1,3789 @@
 +"""Портативный локальный OCR через Indra (datalab-to/indra, ONNX Runtime на CPU).
 +
 +Особенности:
@@ -4490,8 +4490,9 @@ index 0000000..9902dad
 +    import cv2
 +
 +    ih, iw = gray_arr.shape[:2]
-+    bh_h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15))
-+    bh_v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1))
++    # Ядро 9 px выделяет только тонкие линии сетки (1–6 px) и отсеивает высокие штрихи текста
++    bh_h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
++    bh_v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
 +    bh_h = cv2.morphologyEx(gray_arr, cv2.MORPH_BLACKHAT, bh_h_k)
 +    bh_v = cv2.morphologyEx(gray_arr, cv2.MORPH_BLACKHAT, bh_v_k)
 +    _, bh_h_bin = cv2.threshold(bh_h, 22, 255, cv2.THRESH_BINARY)
@@ -4512,11 +4513,13 @@ index 0000000..9902dad
 +    )
 +
 +    if is_crop:
-+        h_len = max(24, iw // 18)
-+        v_len = max(18, ih // 22)
++        # Внутри вырезанной таблицы горизонтальные линии идут через столбцы,
++        # а длинные ядра отсеивают текст и края цветных/тёмных шапок.
++        h_len = max(48, iw // 5)
++        v_len = max(24, ih // 10)
 +    else:
-+        h_len = max(35, iw // 28)
-+        v_len = max(28, ih // 48)
++        h_len = max(40, iw // 25)
++        v_len = max(32, ih // 45)
 +
 +    h_lines = cv2.morphologyEx(
 +        h_src, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
@@ -6378,10 +6381,10 @@ index 0000000..9902dad
 +    h_lines, v_lines = _extract_thin_grid_lines(gray, is_crop=True)
 +    h_proj = (h_lines > 0).sum(axis=1)
 +    v_proj = (v_lines > 0).sum(axis=0)
-+    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(18, int(iw * 0.20))]
-+    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(14, int(ih * 0.18))]
-+    ys = _cluster_positions(raw_ys, tol=max(4, min(10, ih // 100)))
-+    xs = _cluster_positions(raw_xs, tol=max(4, min(10, iw // 120)))
++    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(24, int(iw * 0.30))]
++    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(18, int(ih * 0.22))]
++    ys = _cluster_positions(raw_ys, tol=max(6, min(14, ih // 40)))
++    xs = _cluster_positions(raw_xs, tol=max(6, min(14, iw // 80)))
 +    if len(ys) < 2 or len(xs) < 2:
 +        return ""
 +
@@ -6503,10 +6506,10 @@ index 0000000..9902dad
 +
 +    h_proj = (h_lines > 0).sum(axis=1)
 +    v_proj = (v_lines > 0).sum(axis=0)
-+    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(18, int(iw * 0.20))]
-+    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(14, int(ih * 0.18))]
-+    ys = _cluster_positions(raw_ys, tol=max(4, min(10, ih // 100)))
-+    xs = _cluster_positions(raw_xs, tol=max(4, min(10, iw // 120)))
++    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(24, int(iw * 0.30))]
++    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(18, int(ih * 0.22))]
++    ys = _cluster_positions(raw_ys, tol=max(6, min(14, ih // 40)))
++    xs = _cluster_positions(raw_xs, tol=max(6, min(14, iw // 80)))
 +    if len(ys) < 2 or len(xs) < 2:
 +        return ""
 +
