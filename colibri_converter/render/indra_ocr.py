@@ -41,10 +41,10 @@ LAYOUT_MODES: tuple[str, ...] = ("positioned", "flow")
 BLOCK_TYPES: tuple[str, ...] = ("Text", "Table", "Picture")
 DEFAULT_OCR_DPI = 200
 _CROP_OCR_PAD_PX = 28
-_TABLE_CROP_EXPAND_PX = 20
+_TABLE_CROP_EXPAND_PX = 4
 _TABLE_CROP_PAD_PX = 40
-_TABLE_AUTO_MARGIN_X = 16
-_TABLE_AUTO_MARGIN_Y = 12
+_TABLE_AUTO_MARGIN_X = 5
+_TABLE_AUTO_MARGIN_Y = 4
 DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
 DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 IMG_TOKEN_PREFIX = "[[COLIBRI_IMG_"
@@ -693,8 +693,8 @@ def expand_table_bboxes_to_grid(
         sy = ih / max(1.0, page.height)
         inv_x = page.width / float(iw)
         inv_y = page.height / float(ih)
-        mx_page = max(_TABLE_AUTO_MARGIN_X * inv_x, page.width * 0.008)
-        my_page = max(_TABLE_AUTO_MARGIN_Y * inv_y, page.height * 0.005)
+        mx_page = max(_TABLE_AUTO_MARGIN_X * inv_x, page.width * 0.0025)
+        my_page = max(_TABLE_AUTO_MARGIN_Y * inv_y, page.height * 0.0020)
 
         grids: list[tuple[int, int, int, int, int, int]] = []
         try:
@@ -2231,7 +2231,7 @@ def _pad_png_bytes(png_bytes: bytes, pad: int = _CROP_OCR_PAD_PX) -> bytes:
         return buf.getvalue()
 
 
-def _cluster_positions(positions: list[int], tol: int = 12) -> list[int]:
+def _cluster_spans(positions: list[int], tol: int = 12) -> list[tuple[int, int]]:
     if not positions:
         return []
     ordered = sorted(positions)
@@ -2241,7 +2241,209 @@ def _cluster_positions(positions: list[int], tol: int = 12) -> list[int]:
             groups[-1].append(val)
         else:
             groups.append([val])
-    return [int(round(sum(g) / len(g))) for g in groups]
+    return [(g[0], g[-1]) for g in groups]
+
+
+def _cluster_positions(positions: list[int], tol: int = 12) -> list[int]:
+    return [int(round((s + e) * 0.5)) for s, e in _cluster_spans(positions, tol=tol)]
+
+
+def _detect_table_header_cell_boxes(table_png: bytes) -> list[tuple[int, int, int, int]]:
+    """Возвращает внутренние прямоугольники ячеек шапки по полным линиям сетки.
+
+    Если внутри первой строки отсутствует хотя бы одна внутренняя вертикальная
+    перегородка (настоящий объединённый заголовок ``colspan``), возвращает ``[]``.
+    """
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return []
+
+    with Image.open(io.BytesIO(table_png)) as im:
+        arr = np.asarray(im.convert("L"), dtype=np.uint8)
+    ih, iw = arr.shape[:2]
+    if ih < 60 or iw < 120:
+        return []
+
+    bin_inv = cv2.adaptiveThreshold(
+        arr, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
+    )
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, iw // 4), 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(40, ih // 4)))
+    h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kernel)
+    v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, v_kernel)
+
+    h_proj = (h_lines > 0).sum(axis=1)
+    v_proj = (v_lines > 0).sum(axis=0)
+    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(30, int(iw * 0.70))]
+    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(24, int(ih * 0.65))]
+    y_spans = _cluster_spans(raw_ys, tol=max(6, min(14, ih // 50)))
+    x_spans = _cluster_spans(raw_xs, tol=max(6, min(14, iw // 50)))
+    # Минимум 3 горизонтальных линии (верх, низ шапки, низ тела) и 3 колонки
+    if len(y_spans) < 3 or len(x_spans) < 4:
+        return []
+
+    y0 = y_spans[0][1] + 1
+    y1 = y_spans[1][0] - 1
+    if y1 - y0 < 12:
+        y0 = y_spans[0][1]
+        y1 = y_spans[1][0]
+    if y1 - y0 < 10:
+        return []
+
+    # Проверяем, что все внутренние вертикальные линии реально проходят через шапку
+    for xs_lo, xs_hi in x_spans[1:-1]:
+        cx0 = max(0, xs_lo - 2)
+        cx1 = min(iw, xs_hi + 3)
+        band = v_lines[y0:y1, cx0:cx1]
+        if band.size == 0 or float((band.max(axis=1) > 0).mean()) < 0.55:
+            return []
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for c in range(len(x_spans) - 1):
+        bx0 = x_spans[c][1] + 1
+        bx1 = x_spans[c + 1][0] - 1
+        if bx1 - bx0 < 8:
+            return []
+        boxes.append((bx0, y0, bx1, y1))
+    return boxes
+
+
+def _header_row_needs_repair(table_html: str, n_grid_cols: int) -> tuple[bool, int]:
+    """Проверяет, склеены ли ячейки шапки относительно тела таблицы и линий сетки."""
+    if n_grid_cols < 3 or "<table" not in (table_html or "").lower():
+        return (False, 0)
+    parser = _DocxHtmlParser()
+    parser.feed(table_html)
+    parser.close()
+    parser._flush_para()
+    tbl = next((pl for kind, pl in parser.blocks if kind == "table"), None)
+    if tbl is None:
+        return (False, 0)
+    rows: list[list[dict[str, Any]]] = tbl["rows"]
+    if len(rows) < 2:
+        return (False, 0)
+    hdr = rows[0]
+    if any(c["rowspan"] > 1 for c in hdr):
+        return (False, 0)
+
+    body_max_cols = max((sum(c["colspan"] for c in r) for r in rows[1:]), default=0)
+    if body_max_cols != n_grid_cols:
+        return (False, 0)
+
+    hdr_texts = ["".join(r[0] for r in c["runs"]).strip() for c in hdr]
+    prev_non_empty = sum(1 for t in hdr_texts if t)
+    hdr_has_merge = any(c["colspan"] > 1 for c in hdr)
+    hdr_wrong_count = len(hdr) != n_grid_cols
+    if hdr_has_merge or hdr_wrong_count:
+        return (True, prev_non_empty)
+
+    # Проверяем случай, когда Indra слила две шапки в одну ячейку, оставив соседнюю пустой
+    active_cols: set[int] = set()
+    for r in rows[1:]:
+        ci = 0
+        for c in r:
+            txt = "".join(run[0] for run in c["runs"]).strip()
+            if txt and ci < n_grid_cols:
+                active_cols.add(ci)
+            ci += c["colspan"]
+    hdr_has_empty_active = any(
+        ci in active_cols and not hdr_texts[ci] for ci in range(len(hdr_texts))
+    )
+    return (hdr_has_empty_active, prev_non_empty)
+
+
+def _extract_single_cell_text(cell_page: OcrPage | None) -> str:
+    if cell_page is None:
+        return ""
+    if cell_page.blocks:
+        ordered = sort_blocks_by_bbox(cell_page.blocks, mode="row")
+        raw = " ".join(b.content.strip() for b in ordered if b.content.strip())
+    else:
+        raw = (cell_page.markdown or "").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(r"<br\s*/?>", " ", raw, flags=re.I)
+    cleaned = re.sub(r"</?(p|div|li|h[1-6]|td|th|tr|table)\b[^>]*>", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = html.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _repair_merged_header_row(
+    table_html: str,
+    table_png: bytes | None,
+    *,
+    ocr_fn: Callable[..., list[OcrPage]],
+    threads: int | None = None,
+    model_dir: Path | str | None = None,
+    tmp_dir: Path | None = None,
+    tag: str = "hdr",
+) -> str:
+    """Пере-распознаёт ТОЛЬКО склеенную первую строку (шапку) по линиям сетки.
+
+    Все строки тела таблицы остаются нетронутыми байт в байт.
+    """
+    if not table_png or not table_html or "<table" not in table_html.lower():
+        return table_html
+    cell_boxes = _detect_table_header_cell_boxes(table_png)
+    if not cell_boxes:
+        return table_html
+    needs_fix, prev_non_empty = _header_row_needs_repair(table_html, len(cell_boxes))
+    if not needs_fix:
+        return table_html
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return table_html
+
+    with Image.open(io.BytesIO(table_png)) as im:
+        rgb = im.convert("RGB")
+        iw, ih = rgb.size
+        cell_pngs: list[bytes] = []
+        for x0, y0, x1, y1 in cell_boxes:
+            cx0 = max(0, min(iw - 1, x0))
+            cy0 = max(0, min(ih - 1, y0))
+            cx1 = max(cx0 + 1, min(iw, x1))
+            cy1 = max(cy0 + 1, min(ih, y1))
+            buf = io.BytesIO()
+            rgb.crop((cx0, cy0, cx1, cy1)).save(buf, format="PNG")
+            cell_pngs.append(_pad_png_bytes(buf.getvalue(), pad=24))
+
+    def _run_in_dir(work_dir: Path) -> list[str]:
+        texts: list[str] = []
+        for ci, cpng in enumerate(cell_pngs):
+            cpath = work_dir / f"{tag}_c{ci}.png"
+            cpath.write_bytes(cpng)
+            cpages = ocr_fn(cpath, threads=threads, model_dir=model_dir, pages=None)
+            cpage = cpages[0] if cpages else None
+            texts.append(_extract_single_cell_text(cpage))
+        return texts
+
+    try:
+        if tmp_dir is not None:
+            cell_texts = _run_in_dir(tmp_dir)
+        else:
+            with tempfile.TemporaryDirectory(prefix="colibri_hdr_") as td:
+                cell_texts = _run_in_dir(Path(td))
+    except Exception as exc:
+        log.debug("Не удалось восстановить шапку таблицы (%s): %s", tag, exc)
+        return table_html
+
+    new_non_empty = sum(1 for t in cell_texts if t)
+    if new_non_empty < max(prev_non_empty, len(cell_boxes) - 1):
+        return table_html
+
+    new_tr = "<tr>" + "".join(
+        f"<th>{html.escape(t, quote=False)}</th>" for t in cell_texts
+    ) + "</tr>"
+    updated, count = re.subn(
+        r"<tr\b[^>]*>.*?</tr>", new_tr, table_html, count=1, flags=re.I | re.S
+    )
+    return updated if count == 1 else table_html
 
 
 def _extract_table_by_grid_lines(
@@ -2485,6 +2687,16 @@ def apply_manual_regions(
                     content = _blocks_to_html_table(crop_blocks)
                 if not content and crop_md:
                     content = crop_md
+                if content and "<table" in content.lower():
+                    content = _repair_merged_header_row(
+                        content,
+                        crop_png,
+                        ocr_fn=ocr_fn,
+                        threads=threads,
+                        model_dir=model_dir,
+                        tmp_dir=tmp_dir,
+                        tag=f"tbl_{pos}",
+                    )
             else:
                 sorted_cb = sort_blocks_by_bbox(crop_blocks, mode="row")
                 content = "\n".join(b.content.strip() for b in sorted_cb if b.content.strip())
@@ -2739,6 +2951,7 @@ def ocr_to_export(
         include_pictures=True,
         runner=runner,
     )
+    ocr_fn = runner if runner is not None else _default_indra_runner
     ocr_pages = [
         apply_manual_regions(
             src,
@@ -2752,6 +2965,30 @@ def ocr_to_export(
         else page
         for page in ocr_pages
     ]
+    for page in ocr_pages:
+        tbl_blocks = [
+            b
+            for b in page.blocks
+            if canonical_block_type(b.label) == "Table"
+            and "<table" in (b.content or "").lower()
+        ]
+        if not tbl_blocks:
+            continue
+        try:
+            page_img = render_page_image(src, page.index, dpi=DEFAULT_OCR_DPI)
+        except Exception as exc:
+            log.debug("Рендер стр. %d для проверки шапки таблиц пропущен: %s", page.index, exc)
+            continue
+        for ti, blk in enumerate(tbl_blocks):
+            tbl_png = crop_block_png(page_img, blk.bbox, page.width, page.height)
+            blk.content = _repair_merged_header_row(
+                blk.content,
+                tbl_png,
+                ocr_fn=ocr_fn,
+                threads=threads,
+                model_dir=model_dir,
+                tag=f"p{page.index}_t{ti}",
+            )
     html_text, images_map = build_export_bundle(
         ocr_pages,
         title=title or src.stem,

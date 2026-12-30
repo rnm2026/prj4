@@ -135,7 +135,7 @@ class Worker(QObject):
         sheet_per_table: bool = False,
         xlsx_engine: str = "builtin",
         ocr_engine: str = "auto",
-        ocr_sort: str = "auto",
+        ocr_sort: str = "preview",
     ) -> None:
         super().__init__()
         self._files = files
@@ -379,8 +379,8 @@ class MainWindow(QWidget):
         ocr_row.addWidget(sort_label)
 
         self.ocr_sort_combo = QComboBox()
-        self.ocr_sort_combo.addItem("Авто (bbox / колонки)", "auto")
         self.ocr_sort_combo.addItem("Анализ превью (блоки)", "preview")
+        self.ocr_sort_combo.addItem("Авто (bbox / колонки)", "auto")
         self.ocr_sort_combo.addItem("Сверху вниз (y0, x0)", "row")
         self.ocr_sort_combo.addItem("По колонкам (XY-cut)", "xycut")
         self.ocr_sort_combo.addItem("Как вернула Indra", "indra")
@@ -486,7 +486,7 @@ class MainWindow(QWidget):
         dlg = OcrEditorDialog(
             Path(path),
             parent=self,
-            ocr_sort=self.ocr_sort_combo.currentData() or "auto",
+            ocr_sort=self.ocr_sort_combo.currentData() or "preview",
             xlsx_engine=self.xlsx_engine_combo.currentData() or "builtin",
         )
         dlg.exec()
@@ -506,7 +506,7 @@ class MainWindow(QWidget):
         sheet_per_table = self.sheet_per_table_cb.isChecked()
         xlsx_engine = self.xlsx_engine_combo.currentData() or "builtin"
         ocr_engine = self.ocr_engine_combo.currentData() or "auto"
-        ocr_sort = self.ocr_sort_combo.currentData() or "auto"
+        ocr_sort = self.ocr_sort_combo.currentData() or "preview"
 
         self.output.clear()
         self.progress.setVisible(True)

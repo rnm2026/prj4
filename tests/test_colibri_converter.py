@@ -1808,3 +1808,94 @@ def test_ocr_to_export_keeps_native_table_html_after_grid_expand(
     assert page.blocks[0].bbox[0] < 60.0 and page.blocks[0].bbox[2] > 1140.0
     assert page.blocks[0].modified is False
     assert "<th>Услуга</th><th>Сумма</th>" in html_out
+
+
+def test_repair_merged_header_row_splits_only_header_and_keeps_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Склеенная шапка многоколоночной таблицы чинится по сетке без правки строк тела."""
+    import io
+
+    pil_image = pytest.importorskip("PIL.Image")
+    from colibri_converter.render import indra_ocr
+
+    img = pil_image.new("RGB", (600, 220), (255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    table_png = buf.getvalue()
+
+    # 6 колонок в сетке (0..100, 100..200, ..., 500..600)
+    fake_boxes = [(c * 100 + 2, 4, (c + 1) * 100 - 2, 76) for c in range(6)]
+    monkeypatch.setattr(indra_ocr, "_detect_table_header_cell_boxes", lambda _png: fake_boxes)
+
+    broken_html = (
+        "<table>"
+        "<tr><th>№</th><th>Наименование</th><th>Адрес</th>"
+        '<th colspan="2">Стоимость и кол-во</th><th>Итого</th></tr>'
+        "<tr><td>1</td><td>Услуга</td><td>г.Шымкент</td>"
+        "<td>979,14</td><td>151</td><td>147 850</td></tr>"
+        "</table>"
+    )
+    titles = [
+        "№",
+        "Наименование услуги",
+        "Адрес объекта",
+        "Стоимость услуги за 1 день",
+        "Общее количество дней",
+        "Общая стоимость",
+    ]
+    call_idx = 0
+
+    def fake_runner(_path: Path, **_kw: object) -> list[indra_ocr.OcrPage]:
+        nonlocal call_idx
+        txt = titles[call_idx]
+        call_idx += 1
+        return [
+            indra_ocr.OcrPage(
+                index=0,
+                width=120.0,
+                height=80.0,
+                blocks=[indra_ocr.OcrBlock("Text", (10, 10, 110, 70), txt)],
+            )
+        ]
+
+    repaired = indra_ocr._repair_merged_header_row(
+        broken_html, table_png, ocr_fn=fake_runner, tag="test"
+    )
+    assert call_idx == 6
+    assert "colspan" not in repaired
+    assert repaired.count("<th>") == 6
+    assert "<th>Стоимость услуги за 1 день</th>" in repaired
+    assert "<th>Общее количество дней</th>" in repaired
+    # Строка тела таблицы осталась байт-в-байт нетронутой
+    assert (
+        "<tr><td>1</td><td>Услуга</td><td>г.Шымкент</td>"
+        "<td>979,14</td><td>151</td><td>147 850</td></tr>"
+    ) in repaired
+
+
+def test_repair_merged_header_row_skips_clean_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ровная шапка не вызывает повторный OCR ячеек."""
+    from colibri_converter.render import indra_ocr
+
+    fake_boxes = [(c * 100 + 2, 4, (c + 1) * 100 - 2, 76) for c in range(4)]
+    monkeypatch.setattr(indra_ocr, "_detect_table_header_cell_boxes", lambda _png: fake_boxes)
+
+    clean_html = (
+        "<table>"
+        "<tr><th>№</th><th>Услуга</th><th>Цена</th><th>Сумма</th></tr>"
+        "<tr><td>1</td><td>ТО</td><td>100</td><td>100</td></tr>"
+        "</table>"
+    )
+    calls = 0
+
+    def fail_runner(_path: Path, **_kw: object) -> list[indra_ocr.OcrPage]:
+        nonlocal calls
+        calls += 1
+        return []
+
+    out = indra_ocr._repair_merged_header_row(clean_html, b"png", ocr_fn=fail_runner)
+    assert out == clean_html
+    assert calls == 0
