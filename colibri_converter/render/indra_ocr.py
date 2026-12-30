@@ -2311,6 +2311,30 @@ def _detect_table_header_cell_boxes(table_png: bytes) -> list[tuple[int, int, in
     return boxes
 
 
+def _table_might_have_merged_header(table_html: str) -> bool:
+    """Быстрая проверка HTML без рендера страницы: может ли шапка быть склеена."""
+    if "<table" not in (table_html or "").lower():
+        return False
+    parser = _DocxHtmlParser()
+    parser.feed(table_html)
+    parser.close()
+    parser._flush_para()
+    tbl = next((pl for kind, pl in parser.blocks if kind == "table"), None)
+    if tbl is None:
+        return False
+    rows: list[list[dict[str, Any]]] = tbl["rows"]
+    if len(rows) < 2:
+        return False
+    hdr = rows[0]
+    if any(c["rowspan"] > 1 for c in hdr):
+        return False
+    body_max_cols = max((sum(c["colspan"] for c in r) for r in rows[1:]), default=0)
+    if body_max_cols < 3:
+        return False
+    needs, _prev = _header_row_needs_repair(table_html, body_max_cols)
+    return needs
+
+
 def _header_row_needs_repair(table_html: str, n_grid_cols: int) -> tuple[bool, int]:
     """Проверяет, склеены ли ячейки шапки относительно тела таблицы и линий сетки."""
     if n_grid_cols < 3 or "<table" not in (table_html or "").lower():
@@ -2970,7 +2994,7 @@ def ocr_to_export(
             b
             for b in page.blocks
             if canonical_block_type(b.label) == "Table"
-            and "<table" in (b.content or "").lower()
+            and _table_might_have_merged_header(b.content or "")
         ]
         if not tbl_blocks:
             continue

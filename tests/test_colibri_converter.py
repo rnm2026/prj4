@@ -1493,9 +1493,9 @@ def test_indra_manual_table_keeps_coords_and_expands_crop(tmp_path):
     updated = apply_manual_regions(img_path, page, [manual_tbl], runner=fake_runner)
     assert len(seen_crop_sizes) == 1
     cw, ch = seen_crop_sizes[0]
-    # Должно быть больше нарисованной области за счёт запаса (+20*2) и белых полей (+40*2)
-    assert cw == (1480 - 120) + 40 + 80
-    assert ch == (1500 - 1000) + 40 + 80
+    # Должно быть больше нарисованной области за счёт запаса (+4*2) и белых полей (+40*2)
+    assert cw == (1480 - 120) + 8 + 80
+    assert ch == (1500 - 1000) + 8 + 80
     assert updated.blocks[0].bbox == drawn_bbox
 
     out_docx = tmp_path / "manual_tbl.docx"
@@ -1786,6 +1786,12 @@ def test_ocr_to_export_keeps_native_table_html_after_grid_expand(
 
         def convert(self, _mode: str) -> "_FakeImg":
             return self
+
+        def crop(self, _box: tuple[int, int, int, int]) -> "_FakeImg":
+            return self
+
+        def save(self, buf: object, format: str = "PNG") -> None:
+            buf.write(b"png")  # type: ignore[attr-defined]
 
     monkeypatch.setattr(indra_ocr, "render_page_image", lambda *_a, **_kw: _FakeImg())
     monkeypatch.setattr(

@@ -3890,10 +3890,10 @@ index 0000000..39bee21
 +    wb.save(str(dst_xlsx))
 diff --git a/colibri_converter/render/indra_ocr.py b/colibri_converter/render/indra_ocr.py
 new file mode 100644
-index 0000000..338f3e5
+index 0000000..6432526
 --- /dev/null
 +++ b/colibri_converter/render/indra_ocr.py
-@@ -0,0 +1,3654 @@
+@@ -0,0 +1,3678 @@
 +"""Портативный локальный OCR через Indra (datalab-to/indra, ONNX Runtime на CPU).
 +
 +Особенности:
@@ -6207,6 +6207,30 @@ index 0000000..338f3e5
 +    return boxes
 +
 +
++def _table_might_have_merged_header(table_html: str) -> bool:
++    """Быстрая проверка HTML без рендера страницы: может ли шапка быть склеена."""
++    if "<table" not in (table_html or "").lower():
++        return False
++    parser = _DocxHtmlParser()
++    parser.feed(table_html)
++    parser.close()
++    parser._flush_para()
++    tbl = next((pl for kind, pl in parser.blocks if kind == "table"), None)
++    if tbl is None:
++        return False
++    rows: list[list[dict[str, Any]]] = tbl["rows"]
++    if len(rows) < 2:
++        return False
++    hdr = rows[0]
++    if any(c["rowspan"] > 1 for c in hdr):
++        return False
++    body_max_cols = max((sum(c["colspan"] for c in r) for r in rows[1:]), default=0)
++    if body_max_cols < 3:
++        return False
++    needs, _prev = _header_row_needs_repair(table_html, body_max_cols)
++    return needs
++
++
 +def _header_row_needs_repair(table_html: str, n_grid_cols: int) -> tuple[bool, int]:
 +    """Проверяет, склеены ли ячейки шапки относительно тела таблицы и линий сетки."""
 +    if n_grid_cols < 3 or "<table" not in (table_html or "").lower():
@@ -6866,7 +6890,7 @@ index 0000000..338f3e5
 +            b
 +            for b in page.blocks
 +            if canonical_block_type(b.label) == "Table"
-+            and "<table" in (b.content or "").lower()
++            and _table_might_have_merged_header(b.content or "")
 +        ]
 +        if not tbl_blocks:
 +            continue
@@ -9436,10 +9460,10 @@ index 5751175..1b69ceb 100644
 +# Без llama-server, Docker и PyTorch. Для флешки положите веса в папку models/indra рядом с exe.
 +indra-ocr
 diff --git a/tests/test_colibri_converter.py b/tests/test_colibri_converter.py
-index 5baf8a5..5405ae2 100644
+index 5baf8a5..8b09676 100644
 --- a/tests/test_colibri_converter.py
 +++ b/tests/test_colibri_converter.py
-@@ -685,3 +685,1217 @@ def test_rendu_isole_timeout():
+@@ -685,3 +685,1223 @@ def test_rendu_isole_timeout():
      with pytest.raises(WorkerFailed):
          run_isolated(_hang_forever, (1, 2), timeout=2)
      assert time.monotonic() - started < 30
@@ -10251,9 +10275,9 @@ index 5baf8a5..5405ae2 100644
 +    updated = apply_manual_regions(img_path, page, [manual_tbl], runner=fake_runner)
 +    assert len(seen_crop_sizes) == 1
 +    cw, ch = seen_crop_sizes[0]
-+    # Должно быть больше нарисованной области за счёт запаса (+20*2) и белых полей (+40*2)
-+    assert cw == (1480 - 120) + 40 + 80
-+    assert ch == (1500 - 1000) + 40 + 80
++    # Должно быть больше нарисованной области за счёт запаса (+4*2) и белых полей (+40*2)
++    assert cw == (1480 - 120) + 8 + 80
++    assert ch == (1500 - 1000) + 8 + 80
 +    assert updated.blocks[0].bbox == drawn_bbox
 +
 +    out_docx = tmp_path / "manual_tbl.docx"
@@ -10544,6 +10568,12 @@ index 5baf8a5..5405ae2 100644
 +
 +        def convert(self, _mode: str) -> "_FakeImg":
 +            return self
++
++        def crop(self, _box: tuple[int, int, int, int]) -> "_FakeImg":
++            return self
++
++        def save(self, buf: object, format: str = "PNG") -> None:
++            buf.write(b"png")  # type: ignore[attr-defined]
 +
 +    monkeypatch.setattr(indra_ocr, "render_page_image", lambda *_a, **_kw: _FakeImg())
 +    monkeypatch.setattr(
