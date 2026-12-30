@@ -296,6 +296,11 @@ class _PageCanvasView(QGraphicsView):
         self._origin = QPointF()
         self._rubber: QGraphicsRectItem | None = None
 
+    def cancel_drawing(self) -> None:
+        """Сбрасывает незавершённую рамку перед очисткой сцены."""
+        self._drawing = False
+        self._rubber = None
+
     def set_tool(self, tool: str) -> None:
         self._tool = tool
         if tool == "select":
@@ -395,6 +400,7 @@ class _AutoOcrWorker(QObject):
                 include_pictures=True,
             )
         except Exception as exc:
+            log.exception("Ошибка авторазметки Indra OCR")
             self.failed.emit(str(exc))
             return
         self.finished.emit(pages)
@@ -735,6 +741,8 @@ class OcrEditorDialog(QDialog):
     def _commit_current_page(self) -> None:
         if not (0 <= self._page_idx < len(self._pages)):
             return
+        if not self._items and (self._img_w <= 0 or self._img_h <= 0):
+            return
         page = self._pages[self._page_idx]
         if page.width <= 0:
             page.width = self._img_w
@@ -742,11 +750,14 @@ class OcrEditorDialog(QDialog):
             page.height = self._img_h
         blocks: list[indra_ocr.OcrBlock] = []
         for pos, item in enumerate(self._items):
-            blk = item.block
-            if blk.modified:
-                blk.bbox = _rect_to_bbox(
-                    item.scene_rect(), page.width, page.height, self._img_w, self._img_h
-                )
+            try:
+                blk = item.block
+                if blk.modified:
+                    blk.bbox = _rect_to_bbox(
+                        item.scene_rect(), page.width, page.height, self._img_w, self._img_h
+                    )
+            except RuntimeError:
+                continue
             blk.reading_order = pos
             blocks.append(_clone_block(blk))
         page.blocks = blocks
@@ -757,8 +768,19 @@ class OcrEditorDialog(QDialog):
         self._prev_btn.setEnabled(self._page_idx > 0)
         self._next_btn.setEnabled(self._page_idx < self._total_pages - 1)
 
-        self._scene.clear()
-        self._items = []
+        # Сначала обнуляем ссылки на элементы и глушим сигналы сцены, иначе
+        # selectionChanged внутри scene.clear() обращается к уже удалённому C++-объекту.
+        self._syncing_list = True
+        try:
+            self._canvas.cancel_drawing()
+            self._items = []
+            prev_block = self._scene.blockSignals(True)
+            try:
+                self._scene.clear()
+            finally:
+                self._scene.blockSignals(prev_block)
+        finally:
+            self._syncing_list = False
 
         try:
             pix = self._get_page_pixmap(self._page_idx)
@@ -804,9 +826,13 @@ class OcrEditorDialog(QDialog):
         self._canvas.resetTransform()
 
     def _selected_item(self) -> _RegionItem | None:
-        for item in self._items:
-            if item.isSelected():
-                return item
+        for item in list(self._items):
+            try:
+                if item.isSelected():
+                    return item
+            except RuntimeError:
+                if item in self._items:
+                    self._items.remove(item)
         return None
 
     def _refresh_list(self) -> None:
@@ -846,8 +872,11 @@ class OcrEditorDialog(QDialog):
             self._scene.clearSelection()
             if 0 <= row < len(self._items):
                 item = self._items[row]
-                item.setSelected(True)
-                self._canvas.ensureVisible(item, 30, 30)
+                try:
+                    item.setSelected(True)
+                    self._canvas.ensureVisible(item, 30, 30)
+                except RuntimeError:
+                    log.debug("Выбранная область уже удалена со сцены.")
         finally:
             self._syncing_list = False
 
@@ -891,8 +920,22 @@ class OcrEditorDialog(QDialog):
         item = self._selected_item()
         if item is None:
             return
-        self._items.remove(item)
-        self._scene.removeItem(item)
+        self._syncing_list = True
+        try:
+            if item in self._items:
+                self._items.remove(item)
+            prev_block = self._scene.blockSignals(True)
+            try:
+                try:
+                    item.setSelected(False)
+                    self._scene.removeItem(item)
+                except RuntimeError:
+                    log.debug("Удаляемая область уже отсутствовала на сцене.")
+            finally:
+                self._scene.blockSignals(prev_block)
+        finally:
+            self._syncing_list = False
+        self._commit_current_page()
         self._refresh_list()
         self._status.setText("Область удалена.")
 
@@ -908,9 +951,22 @@ class OcrEditorDialog(QDialog):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        for item in self._items:
-            self._scene.removeItem(item)
+        items = list(self._items)
         self._items.clear()
+        self._syncing_list = True
+        try:
+            prev_block = self._scene.blockSignals(True)
+            try:
+                for item in items:
+                    try:
+                        item.setSelected(False)
+                        self._scene.removeItem(item)
+                    except RuntimeError:
+                        log.debug("Область уже была удалена при очистке.")
+            finally:
+                self._scene.blockSignals(prev_block)
+        finally:
+            self._syncing_list = False
         if 0 <= self._page_idx < len(self._pages):
             self._pages[self._page_idx].blocks = []
         self._refresh_list()

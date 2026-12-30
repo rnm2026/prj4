@@ -36,7 +36,7 @@ log = logging.getLogger("colibri_converter.render.indra_ocr")
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 )
-OCR_SORT_MODES: tuple[str, ...] = ("auto", "row", "xycut", "indra")
+OCR_SORT_MODES: tuple[str, ...] = ("auto", "preview", "row", "xycut", "indra")
 LAYOUT_MODES: tuple[str, ...] = ("positioned", "flow")
 BLOCK_TYPES: tuple[str, ...] = ("Text", "Table", "Picture")
 DEFAULT_OCR_DPI = 200
@@ -47,6 +47,7 @@ DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
 DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 IMG_TOKEN_PREFIX = "[[COLIBRI_IMG_"
 IMG_TOKEN_RE = re.compile(r"\[\[COLIBRI_IMG_(\d+)\]\]")
+_PAGE_NUM_RE = re.compile(r"^[-–—\s]*\d{1,4}[-–—\s]*$")
 
 _SAFE_TAGS: frozenset[str] = frozenset(
     {
@@ -264,9 +265,70 @@ def count_source_pages(source: Path) -> int:
     return 0
 
 
+def _pil_frame_to_rgb(frame: Any) -> Any:
+    """Приводит кадр Pillow любого режима (RGBA/LA/P/CMYK/1/L/16-bit) к чистому RGB."""
+    from PIL import Image, ImageOps
+
+    img = ImageOps.exif_transpose(frame)
+    mode = img.mode
+    if mode in ("RGBA", "LA") or (mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+    if mode == "RGB":
+        return img.copy()
+    return img.convert("RGB")
+
+
+def _load_image_frames_gray(source: Path) -> list[tuple[Any, tuple[float, float]]]:
+    """Читает все кадры PNG/JPG/BMP/TIFF/WEBP через Pillow (включая кириллицу в пути)."""
+    import numpy as np
+    from PIL import Image, ImageSequence
+
+    frames: list[tuple[Any, tuple[float, float]]] = []
+    with Image.open(source) as im:
+        for frame in ImageSequence.Iterator(im):
+            rgb = _pil_frame_to_rgb(frame)
+            size = (float(rgb.width), float(rgb.height))
+            gray = rgb.convert("L")
+            arr = np.ascontiguousarray(np.asarray(gray, dtype=np.uint8))
+            frames.append((arr, size))
+    return frames
+
+
+def _save_image_frames_as_pdf(
+    source: Path,
+    pdf_path: Path,
+    *,
+    dpi: int = DEFAULT_OCR_DPI,
+) -> list[tuple[float, float]]:
+    """Запасной путь: сохраняет кадры изображения во временный PDF через Pillow."""
+    from PIL import Image, ImageSequence
+
+    rgb_frames: list[Any] = []
+    sizes: list[tuple[float, float]] = []
+    with Image.open(source) as im:
+        for frame in ImageSequence.Iterator(im):
+            rgb = _pil_frame_to_rgb(frame)
+            rgb_frames.append(rgb)
+            sizes.append((float(rgb.width), float(rgb.height)))
+    if not rgb_frames:
+        raise ValueError(f"Не удалось прочитать изображение: {source}")
+    first, rest = rgb_frames[0], rgb_frames[1:]
+    first.save(
+        pdf_path,
+        format="PDF",
+        resolution=float(max(72, int(dpi))),
+        save_all=bool(rest),
+        append_images=rest,
+    )
+    return sizes
+
+
 def render_page_image(source: Path, page_index: int = 0, *, dpi: int = 200) -> Any:
     """Рендерит страницу PDF или открывает изображение в формате ``PIL.Image`` RGB."""
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     src = Path(source)
     ext = src.suffix.lower()
@@ -283,7 +345,7 @@ def render_page_image(source: Path, page_index: int = 0, *, dpi: int = 200) -> A
             n_frames = max(1, int(getattr(im, "n_frames", 1)))
             if n_frames > 1:
                 im.seek(max(0, min(page_index, n_frames - 1)))
-            return ImageOps.exif_transpose(im.convert("RGB")).copy()
+            return _pil_frame_to_rgb(im)
     raise ValueError(f"Формат {ext or '(без расширения)'} не поддерживается.")
 
 
@@ -385,6 +447,9 @@ def get_source_page_size(
             from PIL import Image, ImageOps
 
             with Image.open(src) as im:
+                n_frames = max(1, int(getattr(im, "n_frames", 1)))
+                if n_frames > 1:
+                    im.seek(max(0, min(page_index, n_frames - 1)))
                 transposed = ImageOps.exif_transpose(im)
                 return (float(transposed.width), float(transposed.height))
         except Exception as exc:
@@ -815,6 +880,220 @@ def _xycut_sort(
     return _sort_row_bands(blocks)
 
 
+def _rect_intersection_area(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    return (ix1 - ix0) * (iy1 - iy0)
+
+
+def _is_standalone_page_number(blk: OcrBlock, page_width: float) -> bool:
+    txt = (blk.content or "").strip()
+    if not txt or len(txt) > 8:
+        return False
+    w = max(0.0, blk.bbox[2] - blk.bbox[0])
+    return bool(_PAGE_NUM_RE.match(txt)) and w < max(80.0, page_width * 0.12)
+
+
+def _is_centered_short_heading(blk: OcrBlock, page_width: float) -> bool:
+    w = max(0.0, blk.bbox[2] - blk.bbox[0])
+    if w >= page_width * 0.50 or w <= 0.0:
+        return False
+    cx = (blk.bbox[0] + blk.bbox[2]) * 0.5
+    txt = (blk.content or "").strip()
+    return "\n" not in txt and abs(cx - page_width * 0.5) <= page_width * 0.08
+
+
+def _can_merge_text_blocks(
+    a: OcrBlock,
+    b: OcrBlock,
+    *,
+    page_width: float,
+    page_height: float,
+    max_v_gap: float,
+    left_tol: float,
+    obstacles: list[OcrBlock],
+    all_text: list[OcrBlock],
+) -> bool:
+    top, bot = (a, b) if a.bbox[1] <= b.bbox[1] else (b, a)
+    ax0, ay0, ax1, ay1 = top.bbox
+    bx0, by0, bx1, by1 = bot.bbox
+    v_gap = by0 - ay1
+    if v_gap > max_v_gap:
+        return False
+
+    aw = max(1.0, ax1 - ax0)
+    bw = max(1.0, bx1 - bx0)
+    ah = max(1.0, ay1 - ay0)
+    bh = max(1.0, by1 - by0)
+    min_w = min(aw, bw)
+    max_w = max(aw, bw)
+    x_overlap = min(ax1, bx1) - max(ax0, bx0)
+    if x_overlap <= 0.0:
+        return False
+
+    v_overlap = min(ay1, by1) - max(ay0, by0)
+    if v_overlap > 0.55 * min(ah, bh) and x_overlap < 0.70 * min_w:
+        return False
+
+    left_aligned = abs(ax0 - bx0) <= left_tol
+    right_aligned = abs(ax1 - bx1) <= left_tol
+    acx = (ax0 + ax1) * 0.5
+    bcx = (bx0 + bx1) * 0.5
+    center_aligned = abs(acx - bcx) <= max(44.0, page_width * 0.045)
+    overlap_ratio = x_overlap / min_w
+
+    # Не склеиваем номер страницы (например, "5" или "6") с основным текстом
+    if (
+        _is_standalone_page_number(top, page_width)
+        or _is_standalone_page_number(bot, page_width)
+    ) and v_gap > max(12.0, page_height * 0.008):
+        return False
+
+    # Не склеиваем короткий центрированный заголовок с широким абзацем/адресом
+    if not left_aligned and min_w < page_width * 0.48 and max_w > page_width * 0.60:
+        if _is_centered_short_heading(top, page_width) or _is_centered_short_heading(
+            bot, page_width
+        ):
+            return False
+
+    horiz_ok = (
+        (left_aligned and overlap_ratio >= 0.35)
+        or (right_aligned and overlap_ratio >= 0.35)
+        or (center_aligned and overlap_ratio >= 0.55)
+        or overlap_ratio >= 0.70
+    )
+    if not horiz_ok:
+        return False
+
+    union = (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1))
+    gap_strip = (union[0], min(ay1, by0), union[2], max(ay1, by0))
+    for obs in obstacles:
+        obs_area = max(1.0, (obs.bbox[2] - obs.bbox[0]) * (obs.bbox[3] - obs.bbox[1]))
+        if _rect_intersection_area(union, obs.bbox) > obs_area * 0.05:
+            return False
+        if gap_strip[3] > gap_strip[1]:
+            if _rect_intersection_area(gap_strip, obs.bbox) > 0.0:
+                return False
+
+    # Не перешагиваем через чужой текстовый блок внутри объединяемой полосы
+    for other in all_text:
+        if other is top or other is bot:
+            continue
+        if other.bbox[2] <= union[0] or other.bbox[0] >= union[2]:
+            continue
+        if other.bbox[1] >= ay1 - 2.0 and other.bbox[3] <= by0 + 2.0:
+            if other.bbox[0] > max(ax0, bx0) + left_tol:
+                return False
+            if other.bbox[2] < min(ax1, bx1) - left_tol:
+                return False
+    return True
+
+
+def merge_adjacent_text_blocks(
+    blocks: Iterable[OcrBlock],
+    page_width: float = 0.0,
+    page_height: float = 0.0,
+) -> list[OcrBlock]:
+    """Объединяет раздробленные соседние текстовые строки/абзацы одной колонки в единый блок.
+
+    Не затрагивает ``Table`` и ``Picture``, не склеивает левую и правую колонки,
+    отдельные номера страниц и центрированные заголовки.
+    """
+    items = list(blocks)
+    text_blocks = [b for b in items if canonical_block_type(b.label) == "Text"]
+    if len(text_blocks) <= 1:
+        return items
+
+    obstacles = [b for b in items if canonical_block_type(b.label) != "Text"]
+    pw = page_width if page_width > 0 else max((b.bbox[2] for b in items), default=1000.0)
+    ph = page_height if page_height > 0 else max((b.bbox[3] for b in items), default=1414.0)
+
+    single_heights = sorted(
+        max(1.0, b.bbox[3] - b.bbox[1])
+        for b in text_blocks
+        if "\n" not in (b.content or "").strip() and (b.bbox[3] - b.bbox[1]) < ph * 0.06
+    )
+    if single_heights:
+        line_h = single_heights[len(single_heights) // 2]
+    else:
+        all_h = sorted(max(1.0, b.bbox[3] - b.bbox[1]) for b in text_blocks)
+        line_h = min(all_h[len(all_h) // 2], max(36.0, ph * 0.025))
+    line_h = max(12.0, min(line_h, max(44.0, ph * 0.03)))
+
+    max_v_gap = max(38.0, line_h * 1.9, ph * 0.024)
+    left_tol = max(56.0, pw * 0.055)
+
+    # Храним группы исходных блоков, чтобы при склейке сохранять точный порядок строк
+    groups: list[tuple[OcrBlock, list[OcrBlock]]] = [
+        (b, [b]) for b in sorted(text_blocks, key=lambda x: (x.bbox[1], x.bbox[0]))
+    ]
+
+    changed = True
+    while changed and len(groups) > 1:
+        changed = False
+        i = 0
+        while i < len(groups):
+            cur_blk, cur_members = groups[i]
+            j = i + 1
+            while j < len(groups):
+                cand_blk, cand_members = groups[j]
+                if cand_blk.bbox[1] - cur_blk.bbox[3] > max_v_gap:
+                    break
+                cur_all = [g[0] for g in groups]
+                if _can_merge_text_blocks(
+                    cur_blk,
+                    cand_blk,
+                    page_width=pw,
+                    page_height=ph,
+                    max_v_gap=max_v_gap,
+                    left_tol=left_tol,
+                    obstacles=obstacles,
+                    all_text=cur_all,
+                ):
+                    members = sorted(
+                        cur_members + cand_members,
+                        key=lambda m: (m.bbox[1], m.bbox[0], m.reading_order),
+                    )
+                    merged_bbox = (
+                        min(m.bbox[0] for m in members),
+                        min(m.bbox[1] for m in members),
+                        max(m.bbox[2] for m in members),
+                        max(m.bbox[3] for m in members),
+                    )
+                    merged_content = "\n".join(
+                        m.content.strip() for m in members if (m.content or "").strip()
+                    )
+                    cur_blk = OcrBlock(
+                        label="Text",
+                        bbox=merged_bbox,
+                        content=merged_content,
+                        confidence=min(m.confidence for m in members),
+                        reading_order=min(m.reading_order for m in members),
+                        image_bytes=None,
+                        modified=any(m.modified for m in members),
+                    )
+                    cur_members = members
+                    groups[i] = (cur_blk, cur_members)
+                    del groups[j]
+                    changed = True
+                    continue
+                j += 1
+            i += 1
+
+    merged_all = [g[0] for g in groups] + obstacles
+    merged_all.sort(key=lambda b: (b.reading_order, b.bbox[1], b.bbox[0]))
+    for pos, blk in enumerate(merged_all):
+        blk.reading_order = pos
+    return merged_all
+
+
 def sort_blocks_by_bbox(
     blocks: Iterable[OcrBlock],
     page_width: float = 0.0,
@@ -829,6 +1108,8 @@ def sort_blocks_by_bbox(
 
     chosen = (mode or "auto").strip().lower()
     if chosen not in OCR_SORT_MODES:
+        chosen = "auto"
+    if chosen == "preview":
         chosen = "auto"
 
     if chosen == "indra":
@@ -2059,19 +2340,87 @@ def _default_indra_runner(
             load_kwargs["threads"] = _effective_threads(threads)
 
         converter = indra_ocr.load(**load_kwargs)
+        src_path = Path(source)
+        ext = src_path.suffix.lower()
         result_pages: list[OcrPage] = []
-        for idx, page_obj in converter.convert(str(source)):
-            page_num = int(idx) + 1
-            if pages is not None:
-                p0, p1 = pages
-                if page_num < p0:
-                    continue
-                if page_num > p1:
-                    break
-            page_dpi = int(getattr(page_obj, "dpi", 0) or DEFAULT_OCR_DPI)
-            fb_size = get_source_page_size(source, int(idx), dpi=page_dpi)
-            result_pages.append(_page_from_obj(page_obj, int(idx), fallback_size=fb_size))
-        return result_pages
+
+        if ext in IMAGE_EXTENSIONS:
+            frames = _load_image_frames_gray(src_path)
+            if not frames:
+                raise IndraUnavailableError(f"Не удалось прочитать изображение: {src_path}")
+            ocr_method = getattr(converter, "ocr", None)
+            if callable(ocr_method):
+                for idx, (gray_arr, size_wh) in enumerate(frames):
+                    page_num = idx + 1
+                    if pages is not None:
+                        p0, p1 = pages
+                        if page_num < p0:
+                            continue
+                        if page_num > p1:
+                            break
+                    page_obj = ocr_method(gray_arr)
+                    result_pages.append(_page_from_obj(page_obj, idx, fallback_size=size_wh))
+                return result_pages
+
+            with tempfile.TemporaryDirectory(prefix="colibri_img_") as tmp_dir:
+                tmp_pdf = Path(tmp_dir) / "input.pdf"
+                sizes = _save_image_frames_as_pdf(src_path, tmp_pdf, dpi=DEFAULT_OCR_DPI)
+                for idx, page_obj in converter.convert(str(tmp_pdf)):
+                    page_num = int(idx) + 1
+                    if pages is not None:
+                        p0, p1 = pages
+                        if page_num < p0:
+                            continue
+                        if page_num > p1:
+                            break
+                    fb = sizes[int(idx)] if int(idx) < len(sizes) else (0.0, 0.0)
+                    result_pages.append(_page_from_obj(page_obj, int(idx), fallback_size=fb))
+            return result_pages
+
+        try:
+            for idx, page_obj in converter.convert(str(src_path)):
+                page_num = int(idx) + 1
+                if pages is not None:
+                    p0, p1 = pages
+                    if page_num < p0:
+                        continue
+                    if page_num > p1:
+                        break
+                page_dpi = int(getattr(page_obj, "dpi", 0) or DEFAULT_OCR_DPI)
+                fb_size = get_source_page_size(src_path, int(idx), dpi=page_dpi)
+                result_pages.append(_page_from_obj(page_obj, int(idx), fallback_size=fb_size))
+            return result_pages
+        except Exception as pdf_exc:
+            ocr_method = getattr(converter, "ocr", None)
+            if (
+                ext == ".pdf"
+                and callable(ocr_method)
+                and "not a pdf" in str(pdf_exc).lower()
+            ):
+                log.warning(
+                    "Indra convert() не открыл PDF (%s), пробуем рендер через PyMuPDF.", pdf_exc
+                )
+                import numpy as np
+
+                total = count_source_pages(src_path)
+                result_pages = []
+                for idx in range(total):
+                    page_num = idx + 1
+                    if pages is not None:
+                        p0, p1 = pages
+                        if page_num < p0:
+                            continue
+                        if page_num > p1:
+                            break
+                    rgb = render_page_image(src_path, idx, dpi=DEFAULT_OCR_DPI)
+                    size_wh = (float(rgb.width), float(rgb.height))
+                    gray_arr = np.ascontiguousarray(
+                        np.asarray(rgb.convert("L"), dtype=np.uint8)
+                    )
+                    page_obj = ocr_method(gray_arr)
+                    result_pages.append(_page_from_obj(page_obj, idx, fallback_size=size_wh))
+                return result_pages
+            raise
     except IndraUnavailableError:
         raise
     except Exception as exc:
@@ -2123,7 +2472,12 @@ def run_indra_ocr(
             index=page.index,
             width=page.width,
             height=page.height,
-            blocks=sort_blocks_by_bbox(page.blocks, page.width, page.height, mode=chosen_sort),
+            blocks=sort_blocks_by_bbox(
+                merge_adjacent_text_blocks(page.blocks, page.width, page.height),
+                page.width,
+                page.height,
+                mode=chosen_sort,
+            ),
             markdown=page.markdown,
         )
         for page in raw_pages

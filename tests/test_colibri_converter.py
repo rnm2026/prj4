@@ -1516,3 +1516,156 @@ def test_indra_manual_table_keeps_coords_and_expands_crop(tmp_path):
     assert tblp is not None
     tblp_y = int(tblp.attrib[f"{{{ns['w']}}}tblpY"])
     assert tblp_y > 6500
+
+
+def test_indra_image_runner_uses_pillow_for_bmp_png_jpg_cyrillic(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    np = pytest.importorskip("numpy")
+    pil_image = pytest.importorskip("PIL.Image")
+    from colibri_converter.render import indra_ocr
+
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    class _FakeBlock:
+        def __init__(self, label, bbox, text):
+            self.label = label
+            self.bbox = bbox
+            self.text = text
+            self.confidence = 0.99
+            self.reading_order = 0
+
+    class _FakePage:
+        def __init__(self):
+            self.blocks = [_FakeBlock("Text", (10, 10, 150, 40), "Скан тест")]
+            self.markdown = "Скан тест"
+
+    class _FakeConverter:
+        def convert(self, _path):
+            calls.append(("convert", ()))
+            raise AssertionError("convert() не должен вызываться для PNG/JPG/BMP")
+
+        def ocr(self, arr):
+            assert isinstance(arr, np.ndarray)
+            assert arr.ndim == 2 and arr.dtype == np.uint8
+            # Прозрачный фон RGBA должен стать белым (255), а не чёрным (0)
+            assert int(arr[0, 0]) == 255
+            calls.append(("ocr", arr.shape))
+            return _FakePage()
+
+    fake_mod = types.ModuleType("indra_ocr")
+    fake_mod.load = lambda **_kwargs: _FakeConverter()
+    monkeypatch.setitem(sys.modules, "indra_ocr", fake_mod)
+
+    scan_dir = tmp_path / "Сканы"
+    scan_dir.mkdir()
+    for name, mode, fmt in (
+        ("документ_200dpi.png", "RGBA", "PNG"),
+        ("фото_100dpi.jpg", "RGB", "JPEG"),
+        ("бланк_100dpi.bmp", "RGB", "BMP"),
+    ):
+        src = scan_dir / name
+        if mode == "RGBA":
+            img = pil_image.new("RGBA", (220, 120), (255, 255, 255, 0))
+        else:
+            img = pil_image.new("RGB", (220, 120), (255, 255, 255))
+        save_kw = {"dpi": (100, 100)} if "100dpi" in name else {"dpi": (200, 200)}
+        img.save(src, format=fmt, **save_kw)
+        pages = indra_ocr._default_indra_runner(src)
+        assert len(pages) == 1
+        assert pages[0].width == 220.0 and pages[0].height == 120.0
+        assert pages[0].blocks[0].content == "Скан тест"
+
+    assert len(calls) == 3
+    assert all(kind == "ocr" and shape == (120, 220) for kind, shape in calls)
+
+
+def test_indra_merge_adjacent_text_blocks_keeps_columns_and_obstacles():
+    from colibri_converter.render.indra_ocr import OcrBlock, merge_adjacent_text_blocks
+
+    blocks = [
+        OcrBlock("Text", (520, 75, 535, 100), "6", reading_order=0),
+        OcrBlock("Text", (60, 175, 430, 255), 'ЖШС "АБ "BAUR KZ"', reading_order=1),
+        OcrBlock("Text", (60, 260, 445, 315), 'АО "АЛЬФА-БАНК"', reading_order=2),
+        OcrBlock("Text", (60, 320, 390, 350), "ЖСК KZ8994703989", reading_order=3),
+        OcrBlock("Picture", (520, 170, 740, 350), "", reading_order=4),
+        OcrBlock("Text", (840, 175, 1200, 255), 'ТОО "АБ "BAUR KZ"', reading_order=5),
+        OcrBlock("Text", (840, 260, 1205, 345), "ИИК KZ8994703989", reading_order=6),
+        OcrBlock("Table", (55, 410, 1210, 700), "<table><tr><td>1</td></tr></table>",
+                 reading_order=7),
+        OcrBlock("Text", (100, 740, 920, 790), "1) первый пункт", reading_order=8),
+        OcrBlock("Text", (100, 798, 920, 845), "2) второй пункт", reading_order=9),
+    ]
+    merged = merge_adjacent_text_blocks(blocks, 1260.0, 1780.0)
+    assert [b.label for b in merged] == ["Text", "Text", "Picture", "Text", "Table", "Text"]
+    assert merged[0].content.strip() == "6"
+    assert "ЖШС" in merged[1].content and "ЖСК" in merged[1].content
+    assert "ТОО" in merged[3].content and "ИИК" in merged[3].content
+    assert "1) первый пункт" in merged[5].content and "2) второй пункт" in merged[5].content
+
+
+def test_indra_preview_sort_mode_routes_to_positioned_export(tmp_path, monkeypatch):
+    docx = pytest.importorskip("docx")
+    openpyxl = pytest.importorskip("openpyxl")
+    from colibri_converter.cli import build_parser
+    from colibri_converter.engine import _run_indra_to_docx, _run_indra_to_xlsx
+    from colibri_converter.render import indra_ocr
+
+    assert "preview" in indra_ocr.OCR_SORT_MODES
+    args = build_parser().parse_args(["--ocr-sort", "preview", "scan.pdf"])
+    assert args.ocr_sort == "preview"
+
+    src = tmp_path / "scan.pdf"
+    src.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    sample_pages = [
+        indra_ocr.OcrPage(
+            index=0,
+            width=600.0,
+            height=800.0,
+            blocks=[
+                indra_ocr.OcrBlock("Text", (40, 60, 260, 120), "Левый адрес"),
+                indra_ocr.OcrBlock("Text", (340, 60, 560, 120), "Правый адрес"),
+            ],
+        )
+    ]
+    seen_modes: list[tuple[str, bool]] = []
+
+    def _fake_run(_src, *, sort_mode="auto", include_pictures=True, **_kw):
+        seen_modes.append((sort_mode, include_pictures))
+        return sample_pages
+
+    monkeypatch.setattr(indra_ocr, "run_indra_ocr", _fake_run)
+
+    out_docx = tmp_path / "preview.docx"
+    res_docx = _run_indra_to_docx(
+        src,
+        out_docx,
+        pages=None,
+        ocr_sort="preview",
+        ocr_threads=None,
+        ocr_model_dir=None,
+        started=0.0,
+    )
+    assert "анализ превью" in res_docx.backend
+    doc = docx.Document(str(out_docx))
+    xml_text = doc.element.xml
+    assert "Левый адрес" in xml_text and "Правый адрес" in xml_text
+
+    out_xlsx = tmp_path / "preview.xlsx"
+    res_xlsx = _run_indra_to_xlsx(
+        src,
+        out_xlsx,
+        pages=None,
+        ocr_sort="preview",
+        ocr_threads=None,
+        ocr_model_dir=None,
+        xlsx_engine="builtin",
+        timeout=60,
+        started=0.0,
+    )
+    assert "анализ превью" in res_xlsx.backend
+    wb = openpyxl.load_workbook(str(out_xlsx))
+    vals = [c.value for r in wb.active.iter_rows() for c in r if c.value is not None]
+    assert "Левый адрес" in vals and "Правый адрес" in vals
+    assert seen_modes == [("preview", True), ("preview", True)]

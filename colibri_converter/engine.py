@@ -955,6 +955,39 @@ def _run_indra_to_docx(
     ocr_model_dir: Path | str | None,
     started: float,
 ) -> ConversionResult:
+    if (ocr_sort or "").strip().lower() == "preview":
+        try:
+            ocr_pages = indra_ocr.run_indra_ocr(
+                source,
+                pages=pages,
+                threads=ocr_threads,
+                model_dir=ocr_model_dir,
+                sort_mode="preview",
+                include_pictures=True,
+            )
+        except indra_ocr.IndraUnavailableError as exc:
+            raise ConversionError(str(exc)) from None
+        output.parent.mkdir(parents=True, exist_ok=True)
+        indra_ocr.pages_to_docx_positioned(ocr_pages, output)
+        n_pics = sum(
+            1
+            for p in ocr_pages
+            for b in p.blocks
+            if indra_ocr.canonical_block_type(b.label) == "Picture" and b.image_bytes
+        )
+        pic_note = f", картинок: {n_pics}" if n_pics else ""
+        warnings = [
+            f"Выполнен анализ превью Indra (координатные блоки{pic_note}). "
+            "Проверьте критичные цифры и даты вручную."
+        ]
+        return ConversionResult(
+            source=source,
+            output=output,
+            backend=f"indra-ocr (анализ превью{pic_note}) → python-docx",
+            duration_s=time.monotonic() - started,
+            warnings=warnings,
+            ocr_applied=True,
+        )
     try:
         html_text, images_map, _num_pages, warnings = indra_ocr.ocr_to_export(
             source,
@@ -990,6 +1023,41 @@ def _run_indra_to_xlsx(
     timeout: int,
     started: float,
 ) -> ConversionResult:
+    if (ocr_sort or "").strip().lower() == "preview":
+        try:
+            ocr_pages = indra_ocr.run_indra_ocr(
+                source,
+                pages=pages,
+                threads=ocr_threads,
+                model_dir=ocr_model_dir,
+                sort_mode="preview",
+                include_pictures=True,
+            )
+        except indra_ocr.IndraUnavailableError as exc:
+            raise ConversionError(str(exc)) from None
+        output.parent.mkdir(parents=True, exist_ok=True)
+        indra_ocr.pages_to_xlsx_positioned(
+            ocr_pages, output, sheet_title=source.stem or "Документ"
+        )
+        n_pics = sum(
+            1
+            for p in ocr_pages
+            for b in p.blocks
+            if indra_ocr.canonical_block_type(b.label) == "Picture" and b.image_bytes
+        )
+        pic_note = f", картинок: {n_pics}" if n_pics else ""
+        warnings = [
+            f"Выполнен анализ превью Indra (координатная сетка{pic_note}). "
+            "Проверьте критичные цифры и даты вручную."
+        ]
+        return ConversionResult(
+            source=source,
+            output=output,
+            backend=f"indra-ocr (анализ превью{pic_note}) → openpyxl",
+            duration_s=time.monotonic() - started,
+            warnings=warnings,
+            ocr_applied=True,
+        )
     try:
         html_text, images_map, _num_pages, warnings = indra_ocr.ocr_to_export(
             source,
@@ -1123,8 +1191,9 @@ def pdf_to_docx(
         need_ocr = (
             ocr == "always"
             or (ocr == "auto" and density is not None and density < 25)
+            or (ocr == "auto" and ocr_sort == "preview" and chosen_ocr != "ocrmypdf")
         )
-        if density is None:
+        if density is None and not (ocr_sort == "preview" and chosen_ocr != "ocrmypdf"):
             warnings.append("Не удалось проанализировать текстовый слой PDF.")
         elif need_ocr:
             use_indra = chosen_ocr == "indra" or (
@@ -1381,6 +1450,7 @@ def pdf_to_xlsx(
     need_ocr = (
         ocr == "always"
         or (ocr == "auto" and density is not None and density < 25)
+        or (ocr == "auto" and ocr_sort == "preview" and chosen_ocr != "ocrmypdf")
     )
     if need_ocr and (chosen_ocr == "indra" or (chosen_ocr == "auto" and indra_ocr.is_available())):
         try:

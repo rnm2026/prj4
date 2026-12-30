@@ -380,6 +380,7 @@ class MainWindow(QWidget):
 
         self.ocr_sort_combo = QComboBox()
         self.ocr_sort_combo.addItem("Авто (bbox / колонки)", "auto")
+        self.ocr_sort_combo.addItem("Анализ превью (блоки)", "preview")
         self.ocr_sort_combo.addItem("Сверху вниз (y0, x0)", "row")
         self.ocr_sort_combo.addItem("По колонкам (XY-cut)", "xycut")
         self.ocr_sort_combo.addItem("Как вернула Indra", "indra")

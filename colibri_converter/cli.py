@@ -81,10 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--ocr-sort",
-        choices=("auto", "row", "xycut", "indra"),
+        choices=("auto", "preview", "row", "xycut", "indra"),
         default="auto",
         help=(
             "Порядок блоков Indra: auto (выбирает по структуре страницы), "
+            "preview (анализ превью и координатные блоки), "
             "row (сверху вниз, слева направо), xycut (колонки), indra (как вернула Indra)"
         ),
     )
