@@ -1448,3 +1448,71 @@ def test_indra_positioned_docx_textboxes_and_xlsx_grid(tmp_path):
     assert any("Альфа" in v for v in vals)
     assert any("Бета" in v for v in vals)
     assert "147850" in vals
+
+
+def test_indra_manual_table_keeps_coords_and_expands_crop(tmp_path):
+    import zipfile
+    from defusedxml import ElementTree as ET
+
+    from colibri_converter.engine import ocr_pages_to_docx
+    from colibri_converter.render.indra_ocr import (
+        OcrBlock,
+        OcrPage,
+        apply_manual_regions,
+    )
+
+    PIL_Image = pytest.importorskip("PIL.Image")
+    img_path = tmp_path / "sheet.png"
+    PIL_Image.new("RGB", (1654, 2339), "white").save(img_path)
+
+    page = OcrPage(index=0, width=1654.0, height=2339.0, blocks=[])
+    drawn_bbox = (120.0, 1000.0, 1480.0, 1500.0)
+    manual_tbl = OcrBlock("Table", drawn_bbox, "", modified=True)
+
+    seen_crop_sizes: list[tuple[int, int]] = []
+
+    def fake_runner(crop_path, **_kwargs):
+        with PIL_Image.open(crop_path) as cim:
+            seen_crop_sizes.append(cim.size)
+        return [
+            OcrPage(
+                index=0,
+                width=float(seen_crop_sizes[-1][0]),
+                height=float(seen_crop_sizes[-1][1]),
+                blocks=[
+                    OcrBlock(
+                        "Table",
+                        (40, 40, 1400, 540),
+                        "<table><tr><th>№</th><th>Сумма</th></tr>"
+                        "<tr><td>1</td><td>5000</td></tr></table>",
+                    )
+                ],
+            )
+        ]
+
+    updated = apply_manual_regions(img_path, page, [manual_tbl], runner=fake_runner)
+    assert len(seen_crop_sizes) == 1
+    cw, ch = seen_crop_sizes[0]
+    # Должно быть больше нарисованной области за счёт запаса (+20*2) и белых полей (+40*2)
+    assert cw == (1480 - 120) + 40 + 80
+    assert ch == (1500 - 1000) + 40 + 80
+    assert updated.blocks[0].bbox == drawn_bbox
+
+    out_docx = tmp_path / "manual_tbl.docx"
+    ocr_pages_to_docx(img_path, [updated], out_docx, layout_mode="positioned")
+    with zipfile.ZipFile(out_docx) as zf:
+        root = ET.fromstring(zf.read("word/document.xml"))
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    tbl_pr = root.find(".//w:tbl/w:tblPr", ns)
+    assert tbl_pr is not None
+    tags = [el.tag.split("}")[-1] for el in tbl_pr]
+    assert tags.index("tblStyle") < tags.index("tblpPr") < tags.index("tblOverlap")
+    assert tags.index("tblOverlap") < tags.index("tblW") < tags.index("tblLayout")
+
+    overlap = tbl_pr.find("w:tblOverlap", ns)
+    assert overlap is not None and overlap.attrib[f"{{{ns['w']}}}val"] == "overlap"
+    tblp = tbl_pr.find("w:tblpPr", ns)
+    assert tblp is not None
+    tblp_y = int(tblp.attrib[f"{{{ns['w']}}}tblpY"])
+    assert tblp_y > 6500

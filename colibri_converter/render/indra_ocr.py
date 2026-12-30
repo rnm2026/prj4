@@ -41,6 +41,8 @@ LAYOUT_MODES: tuple[str, ...] = ("positioned", "flow")
 BLOCK_TYPES: tuple[str, ...] = ("Text", "Table", "Picture")
 DEFAULT_OCR_DPI = 200
 _CROP_OCR_PAD_PX = 28
+_TABLE_CROP_EXPAND_PX = 20
+_TABLE_CROP_PAD_PX = 40
 DEFAULT_MODEL_REPO = "datalab-to/indra-ocr"
 DEFAULT_MODEL_REVISION = "7b8dfd312a0da369f097a2a06972a7c3795c9236"
 IMG_TOKEN_PREFIX = "[[COLIBRI_IMG_"
@@ -303,6 +305,35 @@ def crop_block_png(
     y0 = max(0, min(img_h - 1, int(round(bbox[1] * sy))))
     x1 = max(x0 + 1, min(img_w, int(round(bbox[2] * sx))))
     y1 = max(y0 + 1, min(img_h, int(round(bbox[3] * sy))))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    cropped = page_image.crop((x0, y0, x1, y1))
+    buf = io.BytesIO()
+    cropped.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _crop_block_with_margin_png(
+    page_image: Any,
+    bbox: tuple[float, float, float, float],
+    page_width: float = 0.0,
+    page_height: float = 0.0,
+    *,
+    expand_px: int = 0,
+) -> bytes | None:
+    """Вырезает область с небольшим запасом наружу (для таблиц), не меняя исходный bbox."""
+    if page_image is None:
+        return None
+    img_w, img_h = page_image.size
+    if img_w <= 0 or img_h <= 0:
+        return None
+    sx = (img_w / page_width) if page_width > 0 else 1.0
+    sy = (img_h / page_height) if page_height > 0 else 1.0
+    ex = max(0, int(expand_px))
+    x0 = max(0, min(img_w - 1, int(round(bbox[0] * sx)) - ex))
+    y0 = max(0, min(img_h - 1, int(round(bbox[1] * sy)) - ex))
+    x1 = max(x0 + 1, min(img_w, int(round(bbox[2] * sx)) + ex))
+    y1 = max(y0 + 1, min(img_h, int(round(bbox[3] * sy)) + ex))
     if x1 - x0 < 4 or y1 - y0 < 4:
         return None
     cropped = page_image.crop((x0, y0, x1, y1))
@@ -1735,8 +1766,8 @@ def _extract_table_by_grid_lines(
 
     h_proj = (h_lines > 0).sum(axis=1)
     v_proj = (v_lines > 0).sum(axis=0)
-    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(25, int(iw * 0.28))]
-    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(25, int(ih * 0.28))]
+    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(20, int(iw * 0.22))]
+    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(20, int(ih * 0.22))]
     ys = _cluster_positions(raw_ys, tol=max(8, ih // 60))
     xs = _cluster_positions(raw_xs, tol=max(8, iw // 60))
     if len(ys) < 2 or len(xs) < 2:
@@ -1902,11 +1933,16 @@ def apply_manual_regions(
                 )
                 continue
 
-            # Новый/изменённый Text или Table -> точечный OCR с белыми полями
-            crop_png = crop_block_png(page_img, reg.bbox, page.width, page.height)
+            # Для таблиц захватываем небольшой запас вокруг рамки (без изменения reg.bbox),
+            # чтобы не обрезать внешние линии сетки при ручном выделении.
+            expand = _TABLE_CROP_EXPAND_PX if btype == "Table" else 0
+            pad_px = _TABLE_CROP_PAD_PX if btype == "Table" else _CROP_OCR_PAD_PX
+            crop_png = _crop_block_with_margin_png(
+                page_img, reg.bbox, page.width, page.height, expand_px=expand
+            )
             if crop_png is None:
                 continue
-            padded_png = _pad_png_bytes(crop_png, pad=_CROP_OCR_PAD_PX)
+            padded_png = _pad_png_bytes(crop_png, pad=pad_px)
             crop_path = tmp_dir / f"crop_{pos}.png"
             crop_path.write_bytes(padded_png)
             crop_pages = ocr_fn(
@@ -2450,26 +2486,44 @@ def _add_positioned_docx_table(
     col_tw = max(180, w_tw // max_cols)
 
     tbl_pr = tbl._tbl.tblPr
-    tbl_w = tbl_pr.find(qn("w:tblW"))
-    if tbl_w is None:
-        tbl_w = OxmlElement("w:tblW")
-        tbl_pr.append(tbl_w)
-    tbl_w.set(qn("w:w"), str(w_tw))
-    tbl_w.set(qn("w:type"), "dxa")
+    # Строгий порядок элементов ECMA-376 CT_TblPrBase:
+    # tblStyle -> tblpPr -> tblOverlap -> tblW -> tblLayout -> tblLook
+    for tag in ("w:tblpPr", "w:tblOverlap", "w:tblLayout"):
+        existing = tbl_pr.find(qn(tag))
+        if existing is not None:
+            tbl_pr.remove(existing)
 
-    old_ppr = tbl_pr.find(qn("w:tblpPr"))
-    if old_ppr is not None:
-        tbl_pr.remove(old_ppr)
+    tbl_style_el = tbl_pr.find(qn("w:tblStyle"))
+    insert_at = list(tbl_pr).index(tbl_style_el) + 1 if tbl_style_el is not None else 0
+
     tblp = OxmlElement("w:tblpPr")
     tblp.set(qn("w:leftFromText"), "0")
     tblp.set(qn("w:rightFromText"), "0")
     tblp.set(qn("w:topFromText"), "0")
     tblp.set(qn("w:bottomFromText"), "0")
-    tblp.set(qn("w:horzAnchor"), "page")
     tblp.set(qn("w:vertAnchor"), "page")
+    tblp.set(qn("w:horzAnchor"), "page")
     tblp.set(qn("w:tblpX"), str(x_tw))
     tblp.set(qn("w:tblpY"), str(y_tw))
-    tbl_pr.insert(0, tblp)
+    tbl_pr.insert(insert_at, tblp)
+
+    # Разрешаем наложение, чтобы Word не выталкивал плавающую таблицу вверх страницы
+    # при касании с соседним текстовым блоком.
+    tbl_overlap = OxmlElement("w:tblOverlap")
+    tbl_overlap.set(qn("w:val"), "overlap")
+    tbl_pr.insert(insert_at + 1, tbl_overlap)
+
+    tbl_w = tbl_pr.find(qn("w:tblW"))
+    if tbl_w is None:
+        tbl_w = OxmlElement("w:tblW")
+        tbl_pr.insert(insert_at + 2, tbl_w)
+    tbl_w.set(qn("w:w"), str(w_tw))
+    tbl_w.set(qn("w:type"), "dxa")
+
+    tbl_layout = OxmlElement("w:tblLayout")
+    tbl_layout.set(qn("w:type"), "fixed")
+    tbl_w_idx = list(tbl_pr).index(tbl_w)
+    tbl_pr.insert(tbl_w_idx + 1, tbl_layout)
 
     tbl_grid = tbl._tbl.find(qn("w:tblGrid"))
     if tbl_grid is not None:
@@ -2582,16 +2636,19 @@ def pages_to_docx_positioned(
             btype = canonical_block_type(blk.label)
             if btype == "Picture":
                 continue
-            x_pt = max(0.0, blk.bbox[0] * sx)
-            y_pt = max(0.0, blk.bbox[1] * sy)
-            w_pt = max(24.0, (blk.bbox[2] - blk.bbox[0]) * sx)
-            h_pt = max(12.0, (blk.bbox[3] - blk.bbox[1]) * sy)
+            x_pt = max(0.0, min(doc_w_pt - 24.0, blk.bbox[0] * sx))
+            y_pt = max(0.0, min(doc_h_pt - 18.0, blk.bbox[1] * sy))
+            w_pt = max(24.0, min(doc_w_pt - x_pt, (blk.bbox[2] - blk.bbox[0]) * sx))
+            h_pt = max(12.0, min(doc_h_pt - y_pt, (blk.bbox[3] - blk.bbox[1]) * sy))
             if btype == "Table":
                 tbl_html = block_content_to_html(blk.content)
                 if "<table" in tbl_html.lower():
                     _add_positioned_docx_table(
                         doc, tbl_html, x_pt=x_pt, y_pt=y_pt, w_pt=w_pt
                     )
+                    sep = doc.add_paragraph()
+                    sep.paragraph_format.space_before = Pt(0)
+                    sep.paragraph_format.space_after = Pt(0)
                     continue
             lines = _block_plain_lines(blk)
             if not lines:
