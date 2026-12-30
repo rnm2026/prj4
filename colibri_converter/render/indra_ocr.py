@@ -585,93 +585,6 @@ def _boxes_from_mask_numpy(
     return out
 
 
-def _extract_thin_grid_lines(gray_arr: Any, *, is_crop: bool = False) -> tuple[Any, Any]:
-    """Выделяет тонкие горизонтальные и вертикальные линии таблицы (в т.ч. на цветной шапке).
-
-    Комбинирует ``MORPH_BLACKHAT`` (гасит заливку шапок любого цвета и подчёркивает
-    тонкие линии экспорта из Excel) и чувствительный ``adaptiveThreshold``.
-    """
-    import cv2
-
-    ih, iw = gray_arr.shape[:2]
-    # Ядро 9 px выделяет только тонкие линии сетки (1–6 px) и отсеивает высокие штрихи текста
-    bh_h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
-    bh_v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
-    bh_h = cv2.morphologyEx(gray_arr, cv2.MORPH_BLACKHAT, bh_h_k)
-    bh_v = cv2.morphologyEx(gray_arr, cv2.MORPH_BLACKHAT, bh_v_k)
-    _, bh_h_bin = cv2.threshold(bh_h, 22, 255, cv2.THRESH_BINARY)
-    _, bh_v_bin = cv2.threshold(bh_v, 22, 255, cv2.THRESH_BINARY)
-
-    adapt = cv2.adaptiveThreshold(
-        gray_arr, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 6
-    )
-    h_src = cv2.bitwise_or(bh_h_bin, adapt)
-    v_src = cv2.bitwise_or(bh_v_bin, adapt)
-
-    # Сшиваем микро-разрывы 1–3 px на тонких линиях после сглаживания PDF/Excel
-    h_src = cv2.morphologyEx(
-        h_src, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
-    )
-    v_src = cv2.morphologyEx(
-        v_src, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))
-    )
-
-    if is_crop:
-        # Внутри вырезанной таблицы горизонтальные линии идут через столбцы,
-        # а длинные ядра отсеивают текст и края цветных/тёмных шапок.
-        h_len = max(48, iw // 5)
-        v_len = max(24, ih // 10)
-    else:
-        h_len = max(40, iw // 25)
-        v_len = max(32, ih // 45)
-
-    h_lines = cv2.morphologyEx(
-        h_src, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
-    )
-    v_lines = cv2.morphologyEx(
-        v_src, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
-    )
-    return h_lines, v_lines
-
-
-def _picture_overlaps_table(
-    pic_bbox: tuple[float, float, float, float],
-    table_boxes: Iterable[tuple[float, float, float, float]],
-) -> bool:
-    """Возвращает True, если картинка пересекает таблицу (тёмная шапка ≠ картинка)."""
-    pic_area = max(1.0, (pic_bbox[2] - pic_bbox[0]) * (pic_bbox[3] - pic_bbox[1]))
-    cx = (pic_bbox[0] + pic_bbox[2]) * 0.5
-    cy = (pic_bbox[1] + pic_bbox[3]) * 0.5
-    for tb in table_boxes:
-        if tb[0] <= cx <= tb[2] and tb[1] <= cy <= tb[3]:
-            return True
-        if _rect_intersection_area(pic_bbox, tb) >= pic_area * 0.15:
-            return True
-    return False
-
-
-def remove_pictures_overlapping_tables(pages: Iterable[OcrPage]) -> int:
-    """Удаляет любые блоки ``Picture``, попавшие внутрь или поверх областей ``Table``."""
-    removed = 0
-    for page in pages:
-        table_boxes = [b.bbox for b in page.blocks if canonical_block_type(b.label) == "Table"]
-        if not table_boxes:
-            continue
-        kept: list[OcrBlock] = []
-        for blk in page.blocks:
-            if canonical_block_type(blk.label) == "Picture" and _picture_overlaps_table(
-                blk.bbox, table_boxes
-            ):
-                removed += 1
-                continue
-            kept.append(blk)
-        if len(kept) != len(page.blocks):
-            for pos, blk in enumerate(kept):
-                blk.reading_order = pos
-            page.blocks = kept
-    return removed
-
-
 def _detect_table_grid_boxes(gray_arr: Any) -> list[tuple[int, int, int, int, int, int]]:
     """Находит замкнутые табличные сетки ``(x0, y0, x1, y1, n_h, n_v)`` по линиям (OpenCV)."""
     try:
@@ -684,7 +597,15 @@ def _detect_table_grid_boxes(gray_arr: Any) -> list[tuple[int, int, int, int, in
     if ih < 80 or iw < 80:
         return []
 
-    h_lines, v_lines = _extract_thin_grid_lines(gray_arr, is_crop=False)
+    bin_inv = cv2.adaptiveThreshold(
+        gray_arr, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
+    )
+    h_len = max(35, iw // 28)
+    v_len = max(30, ih // 45)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
+    h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kernel)
+    v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, v_kernel)
 
     merged = cv2.bitwise_or(h_lines, v_lines)
     dil_k = max(5, min(11, iw // 220))
@@ -710,10 +631,10 @@ def _detect_table_grid_boxes(gray_arr: Any) -> list[tuple[int, int, int, int, in
         comp_v = v_lines[gy:gy1, gx:gx1]
         h_proj = (comp_h > 0).sum(axis=1)
         v_proj = (comp_v > 0).sum(axis=0)
-        raw_ys = np.nonzero(h_proj >= max(20, int(gw * 0.38)))[0].tolist()
-        raw_xs = np.nonzero(v_proj >= max(16, int(gh * 0.38)))[0].tolist()
-        h_ys = _cluster_positions([int(y) for y in raw_ys], tol=max(5, gh // 60))
-        v_xs = _cluster_positions([int(x) for x in raw_xs], tol=max(5, gw // 80))
+        raw_ys = np.nonzero(h_proj >= max(24, int(gw * 0.42)))[0].tolist()
+        raw_xs = np.nonzero(v_proj >= max(20, int(gh * 0.42)))[0].tolist()
+        h_ys = _cluster_positions([int(y) for y in raw_ys], tol=max(6, gh // 40))
+        v_xs = _cluster_positions([int(x) for x in raw_xs], tol=max(6, gw // 40))
         if len(h_ys) < 2 or len(v_xs) < 2:
             continue
         boxes.append((gx, gy, gx1, gy1, len(h_ys), len(v_xs)))
@@ -823,8 +744,13 @@ def expand_table_bboxes_to_grid(
                 (padded[3] - orig[3]) * sy,
             )
             blk.bbox = padded
-            if snapped:
-                blk.modified = True
+            # Сохраняем нативное ровное распознавание таблиц Indra: расширение рамки
+            # вокруг уже готового <table> не должно помечать блок изменённым и
+            # запускать повторную обрезку/пересборку сетки через OpenCV.
+            has_table_html = "<table" in (blk.content or "").lower()
+            if snapped and grew_px > 6.0:
+                if not has_table_html:
+                    blk.modified = True
                 changed_count += 1
             elif grew_px > 10.0:
                 changed_count += 1
@@ -885,8 +811,6 @@ def expand_table_bboxes_to_grid(
             for pos, blk in enumerate(remaining):
                 blk.reading_order = pos
             page.blocks = remaining
-
-        remove_pictures_overlapping_tables([page])
 
     return changed_count
 
@@ -950,18 +874,14 @@ def detect_extra_pictures(
 
         sx = iw / max(1.0, page.width)
         sy = ih / max(1.0, page.height)
-        table_boxes = [b.bbox for b in page.blocks if canonical_block_type(b.label) == "Table"]
         for blk in page.blocks:
             btype = canonical_block_type(blk.label)
             if btype in ("Text", "Table"):
-                pad_m = 6 if btype == "Table" else 4
-                x0 = max(0, int(blk.bbox[0] * sx) - pad_m)
-                y0 = max(0, int(blk.bbox[1] * sy) - pad_m)
-                x1 = min(iw, int(blk.bbox[2] * sx) + pad_m)
-                y1 = min(ih, int(blk.bbox[3] * sy) + pad_m)
+                x0 = max(0, int(blk.bbox[0] * sx) - 4)
+                y0 = max(0, int(blk.bbox[1] * sy) - 4)
+                x1 = min(iw, int(blk.bbox[2] * sx) + 4)
+                y1 = min(ih, int(blk.bbox[3] * sy) + 4)
                 dark_mask[y0:y1, x0:x1] = 0
-                if btype == "Table":
-                    color_mask[y0:y1, x0:x1] = 0
 
         min_dim = max(38, int(min(iw, ih) * 0.032))
         max_area = float(iw * ih) * 0.72
@@ -1008,8 +928,6 @@ def detect_extra_pictures(
                 round(px1 * inv_x, 2),
                 round(py1 * inv_y, 2),
             )
-            if table_boxes and _picture_overlaps_table(page_bbox, table_boxes):
-                continue
             if any(_bbox_iou(page_bbox, ep) > 0.30 for ep in existing_pics):
                 continue
             crop_png = crop_block_png(img, page_bbox, page.width, page.height)
@@ -2326,262 +2244,6 @@ def _cluster_positions(positions: list[int], tol: int = 12) -> list[int]:
     return [int(round(sum(g) / len(g))) for g in groups]
 
 
-def _normalize_cell_for_ocr(cell_gray: Any) -> Any | None:
-    """Убирает цвет/заливку ячейки, инвертирует тёмные шапки, проверяет наличие текста."""
-    import cv2
-    import numpy as np
-
-    ch, cw = cell_gray.shape[:2]
-    if ch < 10 or cw < 10:
-        return None
-    inset = max(3, min(7, min(ch, cw) // 9))
-    inner = cell_gray[inset : ch - inset, inset : cw - inset]
-    if inner.size < 25:
-        return None
-
-    bg = int(np.median(inner))
-    diff = np.abs(inner.astype(np.int16) - bg)
-    ink_pixels = int((diff > 30).sum())
-    if ink_pixels < max(8, int(inner.size * 0.005)):
-        return None
-
-    if bg < 128:
-        work = (255 - inner).astype(np.uint8)
-        bg_norm = 255 - bg
-    else:
-        work = inner.copy()
-        bg_norm = bg
-
-    white_thr = max(110, bg_norm - 22)
-    work[work >= white_thr] = 255
-    if work.shape[0] < 32:
-        work = cv2.resize(work, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-    padded = cv2.copyMakeBorder(work, 18, 18, 18, 18, cv2.BORDER_CONSTANT, value=255)
-    return np.ascontiguousarray(padded, dtype=np.uint8)
-
-
-def _page_blocks_text(page: OcrPage) -> str:
-    if page.blocks:
-        ordered = sort_blocks_by_bbox(page.blocks, page.width, page.height, mode="row")
-        joined = "\n".join(b.content.strip() for b in ordered if (b.content or "").strip())
-        if joined:
-            return joined
-    return (page.markdown or "").strip()
-
-
-def _batch_ocr_cell_arrays(
-    cell_arrays: list[Any],
-    *,
-    threads: int | None = None,
-    model_dir: Path | str | None = None,
-    runner: Callable[..., list[OcrPage]] | None = None,
-    tmp_dir: Path | None = None,
-) -> list[str]:
-    """Распознаёт набор подготовленных ячеек, загружая модель Indra только один раз."""
-    if not cell_arrays:
-        return []
-
-    if runner is not None:
-        from PIL import Image
-
-        results: list[str] = []
-        work_dir = tmp_dir
-        own_tmp = None
-        if work_dir is None:
-            own_tmp = tempfile.TemporaryDirectory(prefix="colibri_cell_")
-            work_dir = Path(own_tmp.name)
-        try:
-            for ci, arr in enumerate(cell_arrays):
-                cp = work_dir / f"cell_{ci}.png"
-                Image.fromarray(arr).save(cp, format="PNG")
-                pages = runner(cp, threads=threads, model_dir=model_dir, pages=None)
-                results.append(_page_blocks_text(pages[0]) if pages else "")
-        finally:
-            if own_tmp is not None:
-                own_tmp.cleanup()
-        return results
-
-    try:
-        import indra_ocr
-    except ImportError:
-        return [""] * len(cell_arrays)
-
-    portable_dir = find_portable_model_dir(model_dir)
-    prev_env_dir = os.environ.get("INDRA_OCR_MODEL_DIR")
-    prev_offline = os.environ.get("HF_HUB_OFFLINE")
-    if portable_dir is not None:
-        os.environ["INDRA_OCR_MODEL_DIR"] = str(portable_dir)
-        os.environ["HF_HUB_OFFLINE"] = "1"
-    try:
-        load_kwargs: dict[str, Any] = {}
-        try:
-            params = inspect.signature(indra_ocr.load).parameters
-            if "threads" in params:
-                load_kwargs["threads"] = _effective_threads(threads)
-            if "furniture" in params:
-                load_kwargs["furniture"] = True
-            if "dpi" in params:
-                load_kwargs["dpi"] = DEFAULT_OCR_DPI
-            if "path" in params and portable_dir is not None:
-                load_kwargs["path"] = str(portable_dir)
-            elif "model_dir" in params and portable_dir is not None:
-                load_kwargs["model_dir"] = str(portable_dir)
-        except (TypeError, ValueError):
-            load_kwargs["threads"] = _effective_threads(threads)
-
-        converter = indra_ocr.load(**load_kwargs)
-        ocr_method = getattr(converter, "ocr", None)
-        if not callable(ocr_method):
-            return [""] * len(cell_arrays)
-
-        texts: list[str] = []
-        for arr in cell_arrays:
-            page_obj = ocr_method(arr)
-            parsed = _page_from_obj(
-                page_obj, 0, fallback_size=(float(arr.shape[1]), float(arr.shape[0]))
-            )
-            texts.append(_page_blocks_text(parsed))
-        return texts
-    except Exception as exc:
-        log.debug("Ошибка по-ячеечного OCR таблицы: %s", exc)
-        return [""] * len(cell_arrays)
-    finally:
-        if portable_dir is not None:
-            if prev_env_dir is None:
-                os.environ.pop("INDRA_OCR_MODEL_DIR", None)
-            else:
-                os.environ["INDRA_OCR_MODEL_DIR"] = prev_env_dir
-            if prev_offline is None:
-                os.environ.pop("HF_HUB_OFFLINE", None)
-            else:
-                os.environ["HF_HUB_OFFLINE"] = prev_offline
-
-
-def _extract_table_by_grid_cells(
-    padded_png: bytes,
-    *,
-    threads: int | None = None,
-    model_dir: Path | str | None = None,
-    runner: Callable[..., list[OcrPage]] | None = None,
-    tmp_dir: Path | None = None,
-) -> str:
-    """Извлекает таблицу строго по линиям сетки: каждая ячейка распознаётся отдельно.
-
-    Игнорирует цветную/тёмную заливку шапок и сохраняет реальные ``colspan``/``rowspan``.
-    """
-    try:
-        import cv2  # noqa: F401
-        import numpy as np
-        from PIL import Image
-    except ImportError:
-        return ""
-
-    with Image.open(io.BytesIO(padded_png)) as im:
-        gray = np.asarray(im.convert("L"), dtype=np.uint8)
-    ih, iw = gray.shape[:2]
-    if ih < 50 or iw < 60:
-        return ""
-
-    h_lines, v_lines = _extract_thin_grid_lines(gray, is_crop=True)
-    h_proj = (h_lines > 0).sum(axis=1)
-    v_proj = (v_lines > 0).sum(axis=0)
-    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(24, int(iw * 0.30))]
-    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(18, int(ih * 0.22))]
-    ys = _cluster_positions(raw_ys, tol=max(6, min(14, ih // 40)))
-    xs = _cluster_positions(raw_xs, tol=max(6, min(14, iw // 80)))
-    if len(ys) < 2 or len(xs) < 2:
-        return ""
-
-    n_rows = len(ys) - 1
-    n_cols = len(xs) - 1
-    if n_cols < 2 and n_rows < 2:
-        return ""
-    if n_rows * n_cols > 400:
-        return ""
-
-    def _has_v_wall(r: int, c_wall: int) -> bool:
-        y0 = ys[r] + 3
-        y1 = ys[r + 1] - 3
-        if y1 <= y0:
-            return True
-        xw = xs[c_wall]
-        strip = v_lines[y0:y1, max(0, xw - 4) : min(iw, xw + 5)]
-        if strip.size == 0:
-            return False
-        return float((strip.max(axis=1) > 0).mean()) >= 0.48
-
-    def _has_h_wall(r_wall: int, c: int) -> bool:
-        x0 = xs[c] + 3
-        x1 = xs[c + 1] - 3
-        if x1 <= x0:
-            return True
-        yw = ys[r_wall]
-        strip = h_lines[max(0, yw - 4) : min(ih, yw + 5), x0:x1]
-        if strip.size == 0:
-            return False
-        return float((strip.max(axis=0) > 0).mean()) >= 0.48
-
-    visited = [[False] * n_cols for _ in range(n_rows)]
-    cells_meta: list[tuple[int, int, int, int, Any | None]] = []
-    ocr_queue: list[Any] = []
-    ocr_indices: list[int] = []
-
-    for r in range(n_rows):
-        for c in range(n_cols):
-            if visited[r][c]:
-                continue
-            c2 = c + 1
-            while c2 < n_cols and not _has_v_wall(r, c2):
-                c2 += 1
-            r2 = r + 1
-            while r2 < n_rows and all(not _has_h_wall(r2, cc) for cc in range(c, c2)):
-                r2 += 1
-            for rr in range(r, r2):
-                for cc in range(c, c2):
-                    visited[rr][cc] = True
-            norm_arr = _normalize_cell_for_ocr(gray[ys[r] : ys[r2], xs[c] : xs[c2]])
-            idx = len(cells_meta)
-            cells_meta.append((r, c, r2 - r, c2 - c, norm_arr))
-            if norm_arr is not None:
-                ocr_indices.append(idx)
-                ocr_queue.append(norm_arr)
-
-    if not ocr_queue:
-        return ""
-    texts = _batch_ocr_cell_arrays(
-        ocr_queue,
-        threads=threads,
-        model_dir=model_dir,
-        runner=runner,
-        tmp_dir=tmp_dir,
-    )
-    if not any(txt.strip() for txt in texts):
-        return ""
-
-    text_map = {idx: txt for idx, txt in zip(ocr_indices, texts, strict=True)}
-    by_row: dict[int, list[tuple[int, int, int, str]]] = {}
-    for idx, (r, c, rs, cs, _arr) in enumerate(cells_meta):
-        by_row.setdefault(r, []).append((c, rs, cs, text_map.get(idx, "")))
-
-    rows_html: list[str] = []
-    for r in range(n_rows):
-        row_cells = sorted(by_row.get(r, []), key=lambda item: item[0])
-        if not row_cells:
-            continue
-        html_cells: list[str] = []
-        for _c, rs, cs, raw_txt in row_cells:
-            attrs = ""
-            if cs > 1:
-                attrs += f' colspan="{cs}"'
-            if rs > 1:
-                attrs += f' rowspan="{rs}"'
-            escaped = html.escape(raw_txt.strip(), quote=False).replace("\n", "<br>")
-            tag = "th" if r == 0 and n_rows >= 2 else "td"
-            html_cells.append(f"<{tag}{attrs}>{escaped}</{tag}>")
-        rows_html.append("<tr>" + "".join(html_cells) + "</tr>")
-    return "<table>" + "".join(rows_html) + "</table>"
-
-
 def _extract_table_by_grid_lines(
     padded_png: bytes,
     crop_blocks: list[OcrBlock],
@@ -2605,15 +2267,22 @@ def _extract_table_by_grid_lines(
     if ih < 40 or iw < 40:
         return ""
 
-    del cv2
-    h_lines, v_lines = _extract_thin_grid_lines(arr, is_crop=True)
+    bin_inv = cv2.adaptiveThreshold(
+        arr, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
+    )
+    h_len = max(25, iw // 6)
+    v_len = max(25, ih // 6)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
+    h_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, h_kernel)
+    v_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, v_kernel)
 
     h_proj = (h_lines > 0).sum(axis=1)
     v_proj = (v_lines > 0).sum(axis=0)
-    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(24, int(iw * 0.30))]
-    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(18, int(ih * 0.22))]
-    ys = _cluster_positions(raw_ys, tol=max(6, min(14, ih // 40)))
-    xs = _cluster_positions(raw_xs, tol=max(6, min(14, iw // 80)))
+    raw_ys = [int(y) for y in range(ih) if h_proj[y] >= max(20, int(iw * 0.22))]
+    raw_xs = [int(x) for x in range(iw) if v_proj[x] >= max(20, int(ih * 0.22))]
+    ys = _cluster_positions(raw_ys, tol=max(8, ih // 60))
+    xs = _cluster_positions(raw_xs, tol=max(8, iw // 60))
     if len(ys) < 2 or len(xs) < 2:
         return ""
 
@@ -2740,7 +2409,6 @@ def apply_manual_regions(
         log.debug("Не удалось отрендерить страницу для ручной разметки: %s", exc)
 
     ocr_fn = runner if runner is not None else _default_indra_runner
-    table_boxes = [r.bbox for r in regions if canonical_block_type(r.label) == "Table"]
     updated_blocks: list[OcrBlock] = []
 
     with tempfile.TemporaryDirectory(prefix="colibri_crop_") as tmp:
@@ -2748,8 +2416,6 @@ def apply_manual_regions(
         for pos, reg in enumerate(regions):
             btype = canonical_block_type(reg.label)
             if btype == "Picture":
-                if table_boxes and _picture_overlaps_table(reg.bbox, table_boxes):
-                    continue
                 img_bytes = reg.image_bytes
                 if reg.modified or img_bytes is None:
                     img_bytes = crop_block_png(page_img, reg.bbox, page.width, page.height)
@@ -2790,56 +2456,36 @@ def apply_manual_regions(
             if crop_png is None:
                 continue
             padded_png = _pad_png_bytes(crop_png, pad=pad_px)
+            crop_path = tmp_dir / f"crop_{pos}.png"
+            crop_path.write_bytes(padded_png)
+            crop_pages = ocr_fn(
+                crop_path,
+                threads=threads,
+                model_dir=model_dir,
+                pages=None,
+            )
+            crop_page = crop_pages[0] if crop_pages else None
+            crop_blocks = crop_page.blocks if crop_page else []
+            crop_md = crop_page.markdown.strip() if crop_page else ""
             if btype == "Table":
-                # Для таблиц с реальными линиями сетки сначала режем и читаем каждую ячейку
-                # отдельно: это исключает склейку столбцов на тонких линиях и цветных шапках.
-                content = _extract_table_by_grid_cells(
-                    padded_png,
-                    threads=threads,
-                    model_dir=model_dir,
-                    runner=runner,
-                    tmp_dir=tmp_dir,
-                )
-                if not content:
-                    crop_path = tmp_dir / f"crop_{pos}.png"
-                    crop_path.write_bytes(padded_png)
-                    crop_pages = ocr_fn(
-                        crop_path,
-                        threads=threads,
-                        model_dir=model_dir,
-                        pages=None,
+                content = ""
+                for cb in crop_blocks:
+                    if "<table" in cb.content.lower():
+                        content = sanitize_block_html(cb.content)
+                        break
+                if not content and "<table" in crop_md.lower():
+                    m_tbl = _HTML_BLOCK_RE.search(crop_md)
+                    if m_tbl:
+                        content = sanitize_block_html(m_tbl.group(1))
+                if not content and crop_page is not None:
+                    content = _extract_table_by_grid_lines(
+                        padded_png, crop_blocks, crop_page.width, crop_page.height
                     )
-                    crop_page = crop_pages[0] if crop_pages else None
-                    crop_blocks = crop_page.blocks if crop_page else []
-                    crop_md = crop_page.markdown.strip() if crop_page else ""
-                    for cb in crop_blocks:
-                        if "<table" in cb.content.lower():
-                            content = sanitize_block_html(cb.content)
-                            break
-                    if not content and "<table" in crop_md.lower():
-                        m_tbl = _HTML_BLOCK_RE.search(crop_md)
-                        if m_tbl:
-                            content = sanitize_block_html(m_tbl.group(1))
-                    if not content and crop_page is not None:
-                        content = _extract_table_by_grid_lines(
-                            padded_png, crop_blocks, crop_page.width, crop_page.height
-                        )
-                    if not content:
-                        content = _blocks_to_html_table(crop_blocks)
-                    if not content and crop_md:
-                        content = crop_md
+                if not content:
+                    content = _blocks_to_html_table(crop_blocks)
+                if not content and crop_md:
+                    content = crop_md
             else:
-                crop_path = tmp_dir / f"crop_{pos}.png"
-                crop_path.write_bytes(padded_png)
-                crop_pages = ocr_fn(
-                    crop_path,
-                    threads=threads,
-                    model_dir=model_dir,
-                    pages=None,
-                )
-                crop_page = crop_pages[0] if crop_pages else None
-                crop_blocks = crop_page.blocks if crop_page else []
-                crop_md = crop_page.markdown.strip() if crop_page else ""
                 sorted_cb = sort_blocks_by_bbox(crop_blocks, mode="row")
                 content = "\n".join(b.content.strip() for b in sorted_cb if b.content.strip())
                 if not content and crop_md:
@@ -3050,9 +2696,6 @@ def run_indra_ocr(
         expand_table_bboxes_to_grid(src, raw_pages)
     if include_pictures:
         detect_extra_pictures(src, raw_pages)
-    if chosen_sort != "indra":
-        remove_pictures_overlapping_tables(raw_pages)
-    if include_pictures:
         populate_picture_crops(src, raw_pages)
 
     if chosen_sort == "indra":
@@ -3568,13 +3211,10 @@ def pages_to_docx_positioned(
         sx = doc_w_pt / max(1.0, pw)
         sy = doc_h_pt / max(1.0, ph)
 
-        # Сначала рисуем плавающие картинки позади текста (исключая перекрытие с таблицами)
-        table_boxes = [b.bbox for b in page.blocks if canonical_block_type(b.label) == "Table"]
+        # Сначала рисуем плавающие картинки позади текста, потом текст и таблицы
         for blk in page.blocks:
             btype = canonical_block_type(blk.label)
             if btype != "Picture" or not blk.image_bytes:
-                continue
-            if table_boxes and _picture_overlaps_table(blk.bbox, table_boxes):
                 continue
             x_pt = max(0.0, blk.bbox[0] * sx)
             y_pt = max(0.0, blk.bbox[1] * sy)
@@ -3676,22 +3316,10 @@ def pages_to_xlsx_positioned(
         )
 
         # Группируем блоки по полосам Y, чтобы шапки слева/справа попали на одну строку
-        page_tbl_boxes = [
-            b.bbox for b in page.blocks if canonical_block_type(b.label) == "Table"
-        ]
         bands = _group_into_row_bands(page.blocks)
         for band in bands:
             table_blocks = [b for b in band if canonical_block_type(b.label) == "Table"]
-            other_blocks = [
-                b
-                for b in band
-                if canonical_block_type(b.label) != "Table"
-                and not (
-                    canonical_block_type(b.label) == "Picture"
-                    and page_tbl_boxes
-                    and _picture_overlaps_table(b.bbox, page_tbl_boxes)
-                )
-            ]
+            other_blocks = [b for b in band if canonical_block_type(b.label) != "Table"]
 
             max_band_h_pt = 18.0
             for blk in other_blocks:

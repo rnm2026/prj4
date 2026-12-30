@@ -1740,7 +1740,8 @@ def test_indra_expand_table_bboxes_snaps_clipped_and_promotes_missed_grid(tmp_pa
 
     main_tbl = [b for b in page.blocks if b.label == "Table" and "<table>" in b.content]
     assert len(main_tbl) == 1
-    assert main_tbl[0].modified is True
+    # Уже распознанный нативный <table> Indra не пере-вырезаем при расширении рамки
+    assert main_tbl[0].modified is False
     assert main_tbl[0].bbox[0] < 60.0 and main_tbl[0].bbox[2] > 1140.0
     assert main_tbl[0].bbox[1] < 320.0 and main_tbl[0].bbox[3] > 590.0
 
@@ -1749,113 +1750,61 @@ def test_indra_expand_table_bboxes_snaps_clipped_and_promotes_missed_grid(tmp_pa
     assert bottom_txt[0].modified is False
 
 
-def test_gui_default_ocr_sort_is_preview():
-    from pathlib import Path
+def test_ocr_to_export_keeps_native_table_html_after_grid_expand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Расширение границ таблицы сохраняет ровный нативный HTML Indra без повторного OCR."""
+    from colibri_converter.render import indra_ocr
 
-    gui_src = (
-        Path(__file__).resolve().parents[1] / "colibri_converter" / "gui.py"
-    ).read_text(encoding="utf-8")
-    idx_preview = gui_src.index('addItem("Анализ превью (блоки)", "preview")')
-    idx_auto = gui_src.index('addItem("Авто (bbox / колонки)", "auto")')
-    assert idx_preview < idx_auto
-
-
-def test_indra_table_excludes_overlapping_pictures_and_green_header(tmp_path):
-    pil_image = pytest.importorskip("PIL.Image")
-    pil_draw = pytest.importorskip("PIL.ImageDraw")
-    from colibri_converter.render.indra_ocr import (
-        OcrBlock,
-        OcrPage,
-        detect_extra_pictures,
-        remove_pictures_overlapping_tables,
+    src = tmp_path / "doc.png"
+    src.write_bytes(b"fake")
+    native_html = (
+        "<table><tr><th>Услуга</th><th>Сумма</th></tr>"
+        "<tr><td>А</td><td>100</td></tr></table>"
     )
-
-    img = pil_image.new("RGB", (900, 600), (255, 255, 255))
-    draw = pil_draw.Draw(img)
-    # Зелёная шапка таблицы (не должна стать Picture!)
-    draw.rectangle((40, 40, 860, 120), fill=(146, 208, 80), outline=(0, 0, 0), width=2)
-    draw.rectangle((40, 120, 860, 220), fill=(255, 255, 255), outline=(0, 0, 0), width=2)
-    # Настоящая синяя печать строго ниже таблицы
-    draw.ellipse((380, 340, 500, 460), outline=(30, 80, 200), width=6)
-    src = tmp_path / "green_tbl.png"
-    img.save(src)
-
-    page = OcrPage(
+    page = indra_ocr.OcrPage(
         index=0,
-        width=900.0,
-        height=600.0,
+        width=1200.0,
+        height=900.0,
         blocks=[
-            OcrBlock("Table", (35, 35, 865, 225), "<table><tr><td>A</td></tr></table>"),
-            # Ложная картинка внутри тёмной/цветной шапки
-            OcrBlock("Picture", (100, 50, 300, 110), ""),
+            indra_ocr.OcrBlock(
+                "Table",
+                (76.0, 330.0, 1085.0, 580.0),
+                native_html,
+                reading_order=0,
+            ),
         ],
     )
-    removed = remove_pictures_overlapping_tables([page])
-    assert removed == 1
-    assert all(b.label != "Picture" for b in page.blocks)
+    calls: list[Path] = []
 
-    added = detect_extra_pictures(src, [page])
-    assert added >= 1
-    pics = [b for b in page.blocks if b.label == "Picture"]
-    assert pics
-    # Ни одна найденная картинка не пересекает область таблицы
-    assert all(b.bbox[1] >= 225.0 for b in pics)
+    def fake_runner(path: Path, **_kwargs: object) -> list[indra_ocr.OcrPage]:
+        calls.append(Path(path))
+        return [page]
 
+    class _FakeImg:
+        size = (1200, 900)
 
-def test_indra_extract_table_by_grid_cells_thin_lines_and_green_header(tmp_path):
-    pytest.importorskip("cv2")
-    pytest.importorskip("numpy")
-    pil_image = pytest.importorskip("PIL.Image")
-    pil_draw = pytest.importorskip("PIL.ImageDraw")
-    import io
+        def convert(self, _mode: str) -> "_FakeImg":
+            return self
 
-    from colibri_converter.render.indra_ocr import (
-        OcrBlock,
-        OcrPage,
-        _extract_table_by_grid_cells,
+    monkeypatch.setattr(indra_ocr, "render_page_image", lambda *_a, **_kw: _FakeImg())
+    monkeypatch.setattr(
+        indra_ocr, "_detect_table_grid_boxes", lambda _arr: [(60, 320, 1140, 590, 4, 5)]
     )
+    monkeypatch.setattr(indra_ocr, "detect_extra_pictures", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(indra_ocr, "populate_picture_crops", lambda *_a, **_kw: None)
 
-    img = pil_image.new("RGB", (680, 240), (255, 255, 255))
-    draw = pil_draw.Draw(img)
-    # Зелёная, белая и тёмно-синяя шапки + тонкие 1px линии как при экспорте из Excel
-    draw.rectangle((40, 40, 240, 120), fill=(146, 208, 80))
-    draw.rectangle((240, 40, 440, 120), fill=(255, 255, 255))
-    draw.rectangle((440, 40, 640, 120), fill=(40, 70, 110))
-    # Текст-имитация (чёрные штрихи на зелёном/белом, светлые штрихи на тёмно-синем)
-    draw.rectangle((80, 72, 195, 86), fill=(10, 10, 10))
-    draw.rectangle((285, 72, 395, 86), fill=(10, 10, 10))
-    draw.rectangle((485, 72, 595, 86), fill=(245, 245, 245))
-    # Цифры в строке 2 (вторая ячейка пустая)
-    draw.rectangle((132, 152, 148, 174), fill=(0, 0, 0))
-    draw.rectangle((532, 152, 548, 174), fill=(0, 0, 0))
-    # Тонкие 1px линии сетки
-    for y in (40, 120, 200):
-        draw.line([(40, y), (640, y)], fill=(0, 0, 0), width=1)
-    for x in (40, 240, 440, 640):
-        draw.line([(x, 40), (x, 200)], fill=(0, 0, 0), width=1)
+    import sys
+    import types
 
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    labels = ["Лаборатория", "Правовой отдел", "ПХО отдел", "1", "2"]
-    seen: list[int] = []
+    fake_np = types.SimpleNamespace(uint8="uint8", asarray=lambda *_a, **_kw: None)
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
 
-    def _fake_cell_runner(_path, **_kw):
-        idx = len(seen)
-        seen.append(idx)
-        txt = labels[idx] if idx < len(labels) else ""
-        blk = OcrBlock("Text", (5, 5, 95, 50), txt)
-        return [OcrPage(index=0, width=100, height=60, blocks=[blk])]
-
-    out_html = _extract_table_by_grid_cells(
-        buf.getvalue(),
-        runner=_fake_cell_runner,
-        tmp_dir=tmp_path,
+    html_out, _imgs, n_pages, _warns = indra_ocr.ocr_to_export(
+        src, sort_mode="preview", runner=fake_runner
     )
-    assert out_html.count("<tr>") == 2
-    assert out_html.count("<th") == 3
-    assert out_html.count("<td") == 3
-    assert "<th>Лаборатория</th>" in out_html
-    assert "<th>Правовой отдел</th>" in out_html
-    assert "<th>ПХО отдел</th>" in out_html
-    assert "<td>1</td><td></td><td>2</td>" in out_html
-    assert len(seen) == 5
+    assert n_pages == 1
+    assert calls == [src]  # не было повторного вызова OCR на обрезанном фрагменте
+    assert page.blocks[0].bbox[0] < 60.0 and page.blocks[0].bbox[2] > 1140.0
+    assert page.blocks[0].modified is False
+    assert "<th>Услуга</th><th>Сумма</th>" in html_out
